@@ -1,0 +1,157 @@
+use crate::{ai::client::ChatMessage, ai::conversations::ConversationStore, theme};
+use ratatui::{
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
+};
+
+#[allow(clippy::too_many_arguments)]
+pub fn render(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    store: &ConversationStore,
+    selected: usize,
+    input: &str,
+    status: &str,
+    generating: bool,
+    draft_messages: &[ChatMessage],
+    conversation_search: &str,
+    scroll: u16,
+) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
+        .split(area);
+    let left = Block::default()
+        .title(if conversation_search.is_empty() {
+            " Conversations "
+        } else {
+            conversation_search
+        })
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER));
+    let li = left.inner(cols[0]);
+    frame.render_widget(left, cols[0]);
+    let items: Vec<ListItem> = store
+        .conversations
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            conversation_search.is_empty()
+                || c.title
+                    .to_lowercase()
+                    .contains(&conversation_search.to_lowercase())
+        })
+        .map(|(i, c)| {
+            ListItem::new(Line::from(Span::styled(
+                &c.title,
+                if i == selected {
+                    Style::default()
+                        .fg(theme::CYAN)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    theme::muted()
+                },
+            )))
+        })
+        .collect();
+    frame.render_widget(List::new(items).highlight_symbol("› "), li);
+
+    let right = Block::default()
+        .title(" AI Tutor ")
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER));
+    let ri = right.inner(cols[1]);
+    frame.render_widget(right, cols[1]);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(5),
+            Constraint::Length(7),
+        ])
+        .split(ri);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(status, theme::accent()),
+            Span::raw("  [N] New  [R] Rename  [X] Delete  [C] Clear"),
+        ])),
+        vertical[0],
+    );
+
+    let mut lines = Vec::new();
+    for message in draft_messages {
+        let (prefix, color) = if message.role == "user" {
+            ("YOU", theme::CYAN)
+        } else {
+            ("ASSISTANT", theme::PURPLE)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{prefix}{}",
+                match message.status {
+                    crate::ai::client::MessageStatus::Streaming => " · streaming",
+                    crate::ai::client::MessageStatus::Complete => "",
+                    crate::ai::client::MessageStatus::Stopped => " · stopped (partial)",
+                    crate::ai::client::MessageStatus::Interrupted => " · interrupted (partial)",
+                }
+            ),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
+        )));
+        for line in message.content.lines() {
+            lines.push(Line::from(line));
+        }
+        lines.push(Line::from(""));
+    }
+    if draft_messages.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "Start a real conversation with the selected provider.",
+            theme::muted(),
+        )));
+    }
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .scroll((scroll, 0)),
+        vertical[1],
+    );
+
+    let input_title = if generating {
+        " Generating — Esc to stop "
+    } else {
+        " Message "
+    };
+    let input_block = Block::default()
+        .title(input_title)
+        .borders(Borders::TOP)
+        .border_style(Style::default().fg(theme::BORDER));
+    let ii = input_block.inner(vertical[2]);
+    frame.render_widget(input_block, vertical[2]);
+    let il = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(2)])
+        .split(ii);
+    frame.render_widget(
+        Paragraph::new(format!("> {}", input)).wrap(Wrap { trim: false }),
+        il[0],
+    );
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("Explain more deeply", theme::accent()),
+                Span::raw("  •  "),
+                Span::styled("Give an example", theme::accent()),
+                Span::raw("  •  "),
+                Span::styled("Hint", theme::accent()),
+            ]),
+            Line::from(vec![
+                Span::styled("[Enter] Send", theme::accent()),
+                Span::raw("  [Esc] Stop  [Ctrl+T] Provider"),
+            ]),
+        ]),
+        il[1],
+    );
+}
