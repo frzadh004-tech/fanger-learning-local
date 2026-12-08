@@ -25,7 +25,17 @@ pub fn articles() -> Vec<Article> {
         Article {
             category: "Learning System",
             title: "Generate a course plan",
-            body: "Press W or choose What to Learn? from the sidebar, enter a topic, and press Enter. An enabled AI provider creates a progressive course outline that is saved transactionally in SQLite; malformed or incomplete AI output is reported and is not saved. Open a generated lesson and press T to discuss it with the AI Assistant. Generated lessons are briefs and exercises rather than full textbooks, and the app does not execute code or provide interactive labs.",
+            body: "Press W, enter a topic, select Persian (default) or English and a difficulty with Tab/Space, then press Enter. Review the complete preview: A/Enter approves and saves transactionally, R regenerates without duplicates, and D/Esc discards without saving. Malformed or incomplete AI output is reported.",
+        },
+        Article {
+            category: "Learning System",
+            title: "Generate lesson content",
+            body: "Open a lesson and press G to generate detailed structured sections. The result is stored separately as a draft, not accepted content. Select a draft and press Enter to accept it; use X and confirm to discard a section, or Shift+R to regenerate unapproved drafts. Existing accepted sections are protected. The AI does not execute code or provide interactive labs.",
+        },
+        Article {
+            category: "AI Assistant",
+            title: "Study with academic context",
+            body: "Open a lesson and press T to ask about it. The tutor prompt includes that lesson's academy/course location, objectives, available sections, actual progress, assessment attempts, and review history when present. It follows the course language, prefers guided hints before full solutions, and never claims it executed code. Unrelated notes are not sent automatically.",
         },
         Article {
             category: "AI Assistant",

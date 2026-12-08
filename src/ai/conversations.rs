@@ -14,6 +14,8 @@ pub struct Conversation {
     pub provider_name: String,
     #[serde(default)]
     pub model_name: String,
+    #[serde(default)]
+    pub lesson_id: Option<String>,
     pub messages: Vec<ChatMessage>,
 }
 
@@ -108,6 +110,7 @@ mod tests {
                 updated_at: 11,
                 provider_name: "Local".into(),
                 model_name: "model".into(),
+                lesson_id: Some("lesson-1".into()),
                 messages: vec![ChatMessage {
                     role: "user".into(),
                     content: "Hello".into(),
@@ -119,6 +122,10 @@ mod tests {
         let restored: ConversationStore = serde_json::from_str(&text).unwrap();
         assert_eq!(restored.conversations[0].title, "Test");
         assert_eq!(restored.conversations[0].model_name, "model");
+        assert_eq!(
+            restored.conversations[0].lesson_id.as_deref(),
+            Some("lesson-1")
+        );
     }
 
     #[test]
@@ -136,6 +143,7 @@ mod tests {
                 updated_at: 2,
                 provider_name: "test".into(),
                 model_name: "model".into(),
+                lesson_id: None,
                 messages: vec![ChatMessage {
                     role: "assistant".into(),
                     content: "received".into(),

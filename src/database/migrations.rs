@@ -1,7 +1,7 @@
 use super::DatabaseError;
 use rusqlite::Connection;
 
-pub(super) const CURRENT_VERSION: u32 = 2;
+pub(super) const CURRENT_VERSION: u32 = 3;
 
 pub(super) const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE academies (
@@ -106,7 +106,7 @@ CREATE INDEX idx_assessments_lesson_created ON assessment_attempts(lesson_id, cr
 CREATE INDEX idx_review_items_due ON review_items(due_at);
 "#;
 
-const ACADEMIC_CORE_SCHEMA: &str = r#"
+pub(super) const ACADEMIC_CORE_SCHEMA: &str = r#"
 ALTER TABLE lessons ADD COLUMN description TEXT NOT NULL DEFAULT '';
 ALTER TABLE lessons ADD COLUMN prerequisites_json TEXT NOT NULL DEFAULT '[]'
     CHECK (json_valid(prerequisites_json));
@@ -391,6 +391,24 @@ CREATE TRIGGER assessments_fts_delete AFTER DELETE ON assessments BEGIN
 END;
 "#;
 
+const LESSON_DRAFT_SCHEMA: &str = r#"
+CREATE TABLE lesson_section_drafts (
+    id           TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    lesson_id    TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    title        TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    section_type TEXT NOT NULL CHECK (section_type IN
+        ('text', 'code', 'terminal_lab', 'math', 'formula', 'table', 'resource',
+         'exercise', 'quiz', 'summary')),
+    content      TEXT NOT NULL DEFAULT '',
+    position     INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX idx_lesson_section_drafts_lesson
+    ON lesson_section_drafts(lesson_id, position, id);
+"#;
+
 pub(super) fn migrate(
     connection: &mut Connection,
     current_version: u32,
@@ -407,6 +425,13 @@ pub(super) fn migrate(
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(ACADEMIC_CORE_SCHEMA)?;
         transaction.pragma_update(None, "user_version", 2)?;
+        transaction.commit()?;
+    }
+    if current_version < 3 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(LESSON_DRAFT_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 3)?;
         transaction.commit()?;
     }
     Ok(())

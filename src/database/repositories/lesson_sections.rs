@@ -47,6 +47,10 @@ impl LessonSectionType {
         }
     }
 
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::parse(value)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Text => "Explanation",
@@ -71,6 +75,25 @@ pub struct LessonSection {
     pub section_type: LessonSectionType,
     pub content: String,
     pub position: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LessonSectionDraft {
+    pub id: String,
+    pub lesson_id: String,
+    pub title: String,
+    pub section_type: LessonSectionType,
+    pub content: String,
+    pub position: i64,
+}
+
+impl LessonSectionDraft {
+    fn validate(&self) -> Result<(), DatabaseError> {
+        validate_required(&self.id, "Draft section ID")?;
+        validate_required(&self.lesson_id, "Lesson ID")?;
+        validate_required(&self.title, "Draft section title")?;
+        validate_position(self.position)
+    }
 }
 
 impl LessonSection {
@@ -106,6 +129,56 @@ impl<'connection> LessonSectionsRepository<'connection> {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn create_draft(&self, section: &LessonSectionDraft) -> Result<(), DatabaseError> {
+        section.validate()?;
+        self.connection.execute(
+            "INSERT INTO lesson_section_drafts
+             (id, lesson_id, title, section_type, content, position)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                section.id,
+                section.lesson_id,
+                section.title,
+                section.section_type.as_str(),
+                section.content,
+                section.position
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_draft(&self, id: &str) -> Result<Option<LessonSectionDraft>, DatabaseError> {
+        self.connection
+            .query_row(
+                "SELECT id, lesson_id, title, section_type, content, position
+                 FROM lesson_section_drafts WHERE id = ?1",
+                [id],
+                row_to_draft,
+            )
+            .optional()
+            .map_err(DatabaseError::from)
+    }
+
+    pub fn list_drafts_for_lesson(
+        &self,
+        lesson_id: &str,
+    ) -> Result<Vec<LessonSectionDraft>, DatabaseError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, lesson_id, title, section_type, content, position
+             FROM lesson_section_drafts WHERE lesson_id = ?1 ORDER BY position, id",
+        )?;
+        let rows = statement.query_map([lesson_id], row_to_draft)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(DatabaseError::from)
+    }
+
+    pub fn delete_draft(&self, id: &str) -> Result<bool, DatabaseError> {
+        let changed = self
+            .connection
+            .execute("DELETE FROM lesson_section_drafts WHERE id = ?1", [id])?;
+        Ok(changed != 0)
     }
 
     pub fn get(&self, id: &str) -> Result<Option<LessonSection>, DatabaseError> {
@@ -190,6 +263,24 @@ fn row_to_section(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonSection> {
         lesson_id: row.get(1)?,
         title: row.get(2)?,
         section_type,
+        content: row.get(4)?,
+        position: row.get(5)?,
+    })
+}
+
+fn row_to_draft(row: &rusqlite::Row<'_>) -> rusqlite::Result<LessonSectionDraft> {
+    let section_type: String = row.get(3)?;
+    Ok(LessonSectionDraft {
+        id: row.get(0)?,
+        lesson_id: row.get(1)?,
+        title: row.get(2)?,
+        section_type: LessonSectionType::parse(&section_type).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                "unknown lesson section type".into(),
+            )
+        })?,
         content: row.get(4)?,
         position: row.get(5)?,
     })

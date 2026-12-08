@@ -14,7 +14,7 @@ cargo run
 - `Ctrl+F` — search the catalog (`Tutor` searches conversations)
 - `Ctrl+L` — resume the most recent unfinished lesson
 - `T` / `Ctrl+T` — AI Assistant
-- `W` — What to Learn? (generate a course plan with the active AI provider)
+- `W` — What to Learn? (create and review a course plan with the active AI provider)
 - `D`, `A`, `C`, `F`, `S`, `G` — Dashboard, Academies, Learning, Search, Statistics, Settings
 - `?` — keyboard shortcuts
 - `Esc` — close an overlay, stop generation, or return to Dashboard
@@ -121,20 +121,30 @@ notes, assessment attempts, or review records are protected from deletion.
 
 An empty catalog is not seeded automatically. Start with `N` on the Academies
 screen to create content manually, or press `W` to ask the active AI provider
-for a progressive course outline and save it transactionally to SQLite. Plans
-contain catalog structure and lesson briefs, not complete authored textbooks.
-Open a lesson and press `T` to ask the AI Assistant to teach it interactively;
-the tutor can explain concepts, guide coding attempts, diagnose submitted code,
-and quiz vocabulary. It does not execute code or provide an isolated lab
+for a progressive course outline. Select the language (Persian is the default;
+English is also supported) and difficulty, review the complete outline, then
+press `A`/`Enter` to save it transactionally. `R` regenerates without creating
+catalog duplicates; `D` or `Esc` discards the preview.
+
+Generated plans provide course structure and lesson briefs, not complete
+authored textbooks. In a lesson, press `G` to generate structured educational
+content. It is saved separately as a draft; select a draft section and press
+`Enter` to accept it, `X` to request deletion, or `Shift+R` to regenerate the
+unapproved draft. Accepted sections are never replaced by generation. Press
+`T` to discuss the current lesson with the AI Assistant. The tutor receives
+targeted course, lesson, section, progress, assessment-attempt, and review
+context; unrelated personal notes are not sent. It can guide coding attempts
+and quiz vocabulary, but it does not execute code or provide an isolated lab
 environment. Security-related lessons are constrained to defensive and
 authorized learning.
 
-The database has a backward-compatible schema-v2 migration for structured
-lesson sections, bookmarks, assessments and submissions, review history,
-learning activity, and full-text catalog search. Existing version-1 records
-are preserved. The reader, progress/resume flow, notes, bookmarks, reviews,
-assessment attempts, search, and persisted dashboard summaries use typed
-repositories. Labs are not implemented and do not execute code or commands.
+The backward-compatible schema-v3 migration adds separate lesson-section
+draft storage while preserving existing accepted content and records. Schema
+v2 includes bookmarks, assessments and submissions, review history, learning
+activity, and full-text catalog search. The reader, progress/resume flow,
+notes, bookmarks, reviews, assessment attempts, search, and persisted
+dashboard summaries use typed repositories. Labs are not implemented and do
+not execute code or commands.
 
 Run the isolated database and application tests with:
 

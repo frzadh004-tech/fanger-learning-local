@@ -59,6 +59,78 @@ mod tests {
     }
 
     #[test]
+    fn version_two_migration_adds_draft_storage_without_changing_existing_content() {
+        let temporary = TemporaryDatabase::new();
+        {
+            let connection = rusqlite::Connection::open(&temporary.path).unwrap();
+            connection
+                .execute_batch(migrations::INITIAL_SCHEMA)
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO academies (id, code, title) VALUES ('a', 'A', 'Academy')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO courses (id, academy_id, title) VALUES ('c', 'a', 'Course')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO modules (id, course_id, title) VALUES ('m', 'c', 'Module')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO chapters (id, module_id, title) VALUES ('ch', 'm', 'Chapter')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lessons (id, chapter_id, title, content)
+                     VALUES ('l', 'ch', 'Lesson', 'accepted legacy text')",
+                    [],
+                )
+                .unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+            connection
+                .execute_batch(migrations::ACADEMIC_CORE_SCHEMA)
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lesson_sections
+                     (id, lesson_id, title, section_type, content, position)
+                     VALUES ('s', 'l', 'Accepted', 'text', 'Keep this', 0)",
+                    [],
+                )
+                .unwrap();
+            connection.pragma_update(None, "user_version", 2).unwrap();
+        }
+
+        let database = Database::open(&temporary.path).unwrap();
+        assert_eq!(database.schema_version().unwrap(), 3);
+        assert!(database.table_exists("lesson_section_drafts").unwrap());
+        assert_eq!(
+            database.lessons().get("l").unwrap().unwrap().content,
+            "accepted legacy text"
+        );
+        assert_eq!(
+            database
+                .lesson_sections()
+                .get("s")
+                .unwrap()
+                .unwrap()
+                .content,
+            "Keep this"
+        );
+    }
+
+    #[test]
     fn reopening_initialized_database_preserves_schema_and_data() {
         let temporary = TemporaryDatabase::new();
         {
@@ -120,7 +192,10 @@ mod tests {
         }
 
         let database = Database::open(&temporary.path).unwrap();
-        assert_eq!(database.schema_version().unwrap(), 2);
+        assert_eq!(
+            database.schema_version().unwrap(),
+            migrations::CURRENT_VERSION
+        );
         assert_eq!(
             database.lessons().get("l").unwrap().unwrap().content,
             "Existing body"

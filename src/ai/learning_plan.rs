@@ -7,7 +7,7 @@ pub struct LearningPlan {
     pub description: String,
     #[serde(default = "beginner")]
     pub difficulty: String,
-    #[serde(default = "english")]
+    #[serde(default = "persian")]
     pub language: String,
     #[serde(default)]
     pub estimated_hours: f64,
@@ -76,7 +76,9 @@ pub fn validate_learning_plan(plan: &LearningPlan) -> Result<(), String> {
     ) {
         return Err("Course difficulty must be beginner, intermediate, or advanced".into());
     }
-    validate_text(&plan.language, "Course language", 40)?;
+    if !matches!(plan.language.as_str(), "fa" | "en") {
+        return Err("Course language must be fa or en".into());
+    }
     if !plan.estimated_hours.is_finite() || !(0.0..=10_000.0).contains(&plan.estimated_hours) {
         return Err("Estimated course hours must be between 0 and 10000".into());
     }
@@ -142,8 +144,8 @@ fn beginner() -> String {
     "beginner".into()
 }
 
-fn english() -> String {
-    "en".into()
+fn persian() -> String {
+    "fa".into()
 }
 
 fn default_minutes() -> i64 {
@@ -198,5 +200,18 @@ mod tests {
                 .contains("between 1 and 12 modules")
         );
         assert!(parse_learning_plan("not JSON").is_err());
+    }
+
+    #[test]
+    fn defaults_legacy_plan_language_to_persian_and_accepts_english() {
+        let persian = valid_plan().replace("\"language\": \"en\",", "");
+        assert_eq!(parse_learning_plan(&persian).unwrap().language, "fa");
+        assert_eq!(parse_learning_plan(valid_plan()).unwrap().language, "en");
+
+        let unsupported = valid_plan().replace("\"en\"", "\"fr\"");
+        assert!(
+            validate_learning_plan(&serde_json::from_str::<LearningPlan>(&unsupported).unwrap())
+                .is_err()
+        );
     }
 }

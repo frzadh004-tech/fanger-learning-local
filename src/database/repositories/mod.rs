@@ -22,7 +22,9 @@ pub use chapters::{Chapter, ChaptersRepository};
 pub use courses::{Course, CoursesRepository};
 pub use dashboard::{ActiveCourse, DashboardRepository, DashboardSummary, RecentLesson};
 pub use learning_progress::{LearningProgress, LearningProgressRepository, ProgressStatus};
-pub use lesson_sections::{LessonSection, LessonSectionType, LessonSectionsRepository};
+pub use lesson_sections::{
+    LessonSection, LessonSectionDraft, LessonSectionType, LessonSectionsRepository,
+};
 pub use lessons::{Lesson, LessonsRepository};
 pub use modules::{LearningModule, ModulesRepository};
 pub use notes::{Note, NotesRepository};

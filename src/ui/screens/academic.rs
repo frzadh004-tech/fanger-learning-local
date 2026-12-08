@@ -48,6 +48,13 @@ pub fn render_reader(
             return;
         }
     };
+    let drafts = match database.lesson_sections().list_drafts_for_lesson(lesson_id) {
+        Ok(drafts) => drafts,
+        Err(error) => {
+            render_error(frame, area, &format!("Lesson draft load failed: {error}"));
+            return;
+        }
+    };
     let progress = match database.progress().get_for_lesson(lesson_id) {
         Ok(progress) => progress,
         Err(error) => {
@@ -66,15 +73,24 @@ pub fn render_reader(
         .border_style(Style::default().fg(theme::BORDER));
     let contents_inner = contents.inner(panes[0]);
     frame.render_widget(contents, panes[0]);
-    let section_items = sections
+    let mut section_items = sections
         .iter()
         .map(|section| {
             ListItem::new(vec![
-                Line::from(section.title.as_str()),
+                Line::from(format!("ACCEPTED · {}", section.title)),
                 Line::from(Span::styled(section.section_type.label(), theme::muted())),
             ])
         })
         .collect::<Vec<_>>();
+    section_items.extend(drafts.iter().map(|draft| {
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                format!("DRAFT · {}", draft.title),
+                theme::accent(),
+            )),
+            Line::from(Span::styled(draft.section_type.label(), theme::muted())),
+        ])
+    }));
     let mut list_state = ListState::default();
     if !section_items.is_empty() {
         list_state.select(Some(section_selected.min(section_items.len() - 1)));
@@ -100,8 +116,13 @@ pub fn render_reader(
     let body_inner = body.inner(panes[1]);
     frame.render_widget(body, panes[1]);
     let selected_section = sections.get(section_selected);
+    let selected_draft = section_selected
+        .checked_sub(sections.len())
+        .and_then(|index| drafts.get(index));
     let (heading, type_label) = if let Some(section) = selected_section {
         (section.title.as_str(), section.section_type.label())
+    } else if let Some(draft) = selected_draft {
+        (draft.title.as_str(), "Draft · not accepted")
     } else {
         ("Lesson description", "Lesson text")
     };
@@ -113,7 +134,11 @@ pub fn render_reader(
     if let Some(section) = selected_section
         && !section.content.trim().is_empty()
     {
-        lines.extend(section.content.lines().map(Line::from));
+        append_section_content(&mut lines, section.section_type, &section.content);
+    } else if let Some(draft) = selected_draft
+        && !draft.content.trim().is_empty()
+    {
+        append_section_content(&mut lines, draft.section_type, &draft.content);
     } else if selected_section.is_none() && !lesson.description.trim().is_empty() {
         lines.extend(lesson.description.lines().map(Line::from));
         if !lesson.content.trim().is_empty() {
@@ -121,7 +146,9 @@ pub fn render_reader(
             lines.extend(lesson.content.lines().map(Line::from));
         }
     } else if selected_section.is_none() {
-        lines.push(Line::from("No lesson content has been added."));
+        lines.push(Line::from(
+            "No accepted lesson content. Press G to generate a draft.",
+        ));
     } else {
         lines.push(Line::from("This section has no content yet."));
     }
@@ -154,7 +181,11 @@ pub fn render_reader(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ Section  PgUp/PgDn Scroll  B Bookmark  N Note  A Add section  U Edit section  M Complete  Esc Back",
+        "↑/↓ Section  PgUp/PgDn Scroll  Enter Accept draft  G Generate  Shift+R Regenerate  X Delete  T Tutor",
+        theme::accent(),
+    )));
+    lines.push(Line::from(Span::styled(
+        "B Bookmark  N Note  A Add section  U Edit section  M Complete  Esc Back",
         theme::accent(),
     )));
     if !message.is_empty() {
@@ -168,14 +199,151 @@ pub fn render_reader(
     );
 }
 
-pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, topic: &str, status: &str) {
+fn append_section_content<'a>(
+    lines: &mut Vec<Line<'a>>,
+    section_type: crate::database::repositories::LessonSectionType,
+    content: &'a str,
+) {
+    use crate::database::repositories::LessonSectionType;
+
+    match section_type {
+        LessonSectionType::Code => {
+            lines.extend(content.lines().map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::GREEN),
+                ))
+            }));
+        }
+        LessonSectionType::TerminalLab => {
+            lines.push(Line::from(Span::styled(
+                "Instructions only — commands are not executed by Fanger Academy.",
+                theme::accent(),
+            )));
+            lines.extend(content.lines().map(Line::from));
+        }
+        LessonSectionType::Math | LessonSectionType::Formula => {
+            lines.extend(content.lines().map(|line| {
+                Line::from(Span::styled(
+                    line.to_string(),
+                    Style::default().fg(theme::CYAN),
+                ))
+            }));
+        }
+        LessonSectionType::Exercise | LessonSectionType::Quiz => {
+            lines.push(Line::from(Span::styled(
+                if section_type == LessonSectionType::Quiz {
+                    "Knowledge check"
+                } else {
+                    "Practice exercise"
+                },
+                theme::accent(),
+            )));
+            lines.extend(content.lines().map(Line::from));
+        }
+        _ => lines.extend(content.lines().map(Line::from)),
+    }
+}
+
+pub struct LearningPlanView<'a> {
+    pub topic: &'a str,
+    pub language: &'a str,
+    pub difficulty: &'a str,
+    pub selected_field: usize,
+    pub plan: Option<&'a crate::ai::learning_plan::LearningPlan>,
+    pub scroll: u16,
+    pub status: &'a str,
+}
+
+pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, view: LearningPlanView<'_>) {
+    let LearningPlanView {
+        topic,
+        language,
+        difficulty,
+        selected_field,
+        plan,
+        scroll,
+        status,
+    } = view;
     let block = Block::default()
-        .title(" What do you need to learn? ")
+        .title(if plan.is_some() {
+            " Review Course Plan "
+        } else {
+            " What do you need to learn? "
+        })
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(Style::default().fg(theme::BORDER));
     let inner = block.inner(area);
     frame.render_widget(block, area);
+    if let Some(plan) = plan {
+        let mut lines = vec![
+            Line::from(Span::styled(
+                format!("Academy: Learning plan: {}", plan.title),
+                theme::title(),
+            )),
+            Line::from(format!("Course: {}", plan.title)),
+            Line::from(plan.description.as_str()),
+            Line::from(format!(
+                "Difficulty: {}  Language: {}  Estimated time: {:.1} hours",
+                plan.difficulty,
+                if plan.language == "fa" {
+                    "Persian (fa)"
+                } else {
+                    "English (en)"
+                },
+                plan.estimated_hours
+            )),
+            Line::from(""),
+        ];
+        for (module_index, module) in plan.modules.iter().enumerate() {
+            lines.push(Line::from(Span::styled(
+                format!("Module {}: {}", module_index + 1, module.title),
+                theme::title(),
+            )));
+            if !module.description.is_empty() {
+                lines.push(Line::from(module.description.as_str()));
+            }
+            for (chapter_index, chapter) in module.chapters.iter().enumerate() {
+                lines.push(Line::from(Span::styled(
+                    format!("  Chapter {}: {}", chapter_index + 1, chapter.title),
+                    theme::accent(),
+                )));
+                if !chapter.description.is_empty() {
+                    lines.push(Line::from(format!("  {}", chapter.description)));
+                }
+                for (lesson_index, lesson) in chapter.lessons.iter().enumerate() {
+                    lines.push(Line::from(format!(
+                        "    Lesson {}: {} ({} min)",
+                        lesson_index + 1,
+                        lesson.title,
+                        lesson.estimated_minutes
+                    )));
+                    if !lesson.description.is_empty() {
+                        lines.push(Line::from(format!("      {}", lesson.description)));
+                    }
+                    for objective in &lesson.objectives {
+                        lines.push(Line::from(format!("      Objective: {objective}")));
+                    }
+                    for prerequisite in &lesson.prerequisites {
+                        lines.push(Line::from(format!("      Prerequisite: {prerequisite}")));
+                    }
+                }
+            }
+            lines.push(Line::from(""));
+        }
+        lines.push(Line::from(Span::styled(status, theme::accent())));
+        lines.push(Line::from(
+            "A/Enter Approve and save  R Regenerate  D/Esc Discard  ↑/↓ Scroll",
+        ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: true })
+                .scroll((scroll, 0)),
+            inner,
+        );
+        return;
+    }
     let mut lines = vec![
         Line::from(Span::styled(
             "Describe a subject, goal, or skill.",
@@ -186,20 +354,60 @@ pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, topic: &str,
         Line::from("Programming from zero · Server administration · defensive security"),
         Line::from(""),
         Line::from(Span::styled(
-            "The AI will create a beginner-to-advanced course outline and save it in My Academies.",
+            "The AI creates a course outline for your review; it is saved only after approval.",
             theme::muted(),
         )),
-        Line::from("Lessons can then be studied with the AI Assistant, one step at a time."),
         Line::from(""),
-        Line::from(format!("Subject: {topic}_")),
+        Line::from(vec![
+            Span::styled(
+                if selected_field == 0 { "› " } else { "  " },
+                if selected_field == 0 {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
+            ),
+            Span::raw(format!("Subject: {topic}_")),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if selected_field == 1 { "› " } else { "  " },
+                if selected_field == 1 {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
+            ),
+            Span::raw(format!(
+                "Language: {}  (Tab to select, Space/←/→ to change)",
+                if language == "fa" {
+                    "Persian (fa)"
+                } else {
+                    "English (en)"
+                }
+            )),
+        ]),
+        Line::from(vec![
+            Span::styled(
+                if selected_field == 2 { "› " } else { "  " },
+                if selected_field == 2 {
+                    theme::accent()
+                } else {
+                    theme::muted()
+                },
+            ),
+            Span::raw(format!(
+                "Difficulty: {difficulty}  (Tab to select, Space/←/→ to change)"
+            )),
+        ]),
         Line::from(""),
         Line::from(Span::styled(status, theme::accent())),
         Line::from(""),
-        Line::from("Type your subject  Enter Create plan  Esc Back"),
+        Line::from("Tab Select field  Enter Generate plan  Esc Back"),
     ];
     if topic.is_empty() {
         lines.insert(
-            8,
+            7,
             Line::from(Span::styled("Enter a subject to begin.", theme::muted())),
         );
     }
