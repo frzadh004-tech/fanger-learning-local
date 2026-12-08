@@ -611,7 +611,14 @@ impl<'connection> AssessmentsRepository<'connection> {
         self.connection.execute(
             "INSERT INTO assessment_evaluations
              (id, submission_id, question_id, evaluation_type, outcome, confidence, score, feedback)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(submission_id, question_id) DO UPDATE SET
+                evaluation_type = excluded.evaluation_type,
+                outcome = excluded.outcome,
+                confidence = excluded.confidence,
+                score = excluded.score,
+                feedback = excluded.feedback,
+                evaluated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
             params![
                 evaluation.id,
                 evaluation.submission_id,
@@ -624,6 +631,24 @@ impl<'connection> AssessmentsRepository<'connection> {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn evaluation_for_question(
+        &self,
+        submission_id: &str,
+        question_id: &str,
+    ) -> Result<Option<AssessmentEvaluation>, DatabaseError> {
+        self.connection
+            .query_row(
+                "SELECT id, submission_id, question_id, evaluation_type, outcome, confidence,
+                        score, feedback, evaluated_at
+                 FROM assessment_evaluations
+                 WHERE submission_id = ?1 AND question_id = ?2",
+                params![submission_id, question_id],
+                row_to_evaluation,
+            )
+            .optional()
+            .map_err(DatabaseError::from)
     }
 
     pub fn evaluations_for_submission(

@@ -94,8 +94,10 @@ pub fn render(
         Paragraph::new(vec![
             Line::from(Span::styled(provider_summary, theme::accent())),
             Line::from(Span::styled(status, theme::muted())),
-            Line::from("[Alt+H] Hint  [Alt+S] Simpler  [Alt+E] Example  [Alt+X] Exercise  [Alt+Down] Next"),
-            Line::from("[Alt+F] Solution  [Alt+V] Review concept  [Alt+N] New conversation  [Alt+R] Rename"),
+            Line::from(
+                "[Alt+H] Hint  [Alt+S] Simpler  [Alt+E] Example  [Alt+X] Exercise  [Alt+Down] Next",
+            ),
+            Line::from("[Alt+F] Solution  [Alt+V] Review  [Alt+I] Retry evaluation"),
         ])
         .wrap(Wrap { trim: true }),
         vertical[0],
@@ -166,14 +168,20 @@ pub fn render(
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled("[Alt+E] Explain", theme::accent()),
+                Span::styled("[Alt+Y] Copy", theme::accent()),
                 Span::raw("  •  "),
-                Span::styled("[Alt+G] Example", theme::accent()),
+                Span::styled("[Alt+U] Retry response", theme::accent()),
                 Span::raw("  •  "),
-                Span::styled("[Alt+S] Summarize", theme::accent()),
+                Span::styled(
+                    "[Alt+N] New  [Alt+R] Rename  [Alt+X] Delete",
+                    theme::accent(),
+                ),
             ]),
             Line::from(vec![
-                Span::styled("[Enter] Send", theme::accent()),
+                Span::styled(
+                    "[Enter] Ask  [Alt+Enter] Submit exercise answer",
+                    theme::accent(),
+                ),
                 Span::raw("  [Esc] Stop / Back  [Alt+P] AI settings"),
             ]),
         ]),

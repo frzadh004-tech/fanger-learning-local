@@ -181,11 +181,11 @@ pub fn render_reader(
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ Section  PgUp/PgDn Scroll  Enter Accept draft  G Generate  Shift+R Regenerate  X Delete  T Tutor",
+        "↑/↓ Section  PgUp/PgDn Scroll  Enter Accept draft  g Generate lesson  Shift+R Regenerate  X Delete  T Tutor",
         theme::accent(),
     )));
     lines.push(Line::from(Span::styled(
-        "B Bookmark  N Note  A Add section  U Edit section  M Complete  Esc Back",
+        "G Quiz draft  B Bookmark  N Note  A Add section  U Edit section  M Complete  Esc Back",
         theme::accent(),
     )));
     if !message.is_empty() {
@@ -621,6 +621,12 @@ pub struct AssessmentView<'a> {
     pub attempt: Option<&'a AssessmentSubmission>,
     pub question: Option<&'a crate::database::repositories::AssessmentQuestion>,
     pub answer_text: &'a str,
+    pub history: &'a [AssessmentSubmission],
+    pub history_mode: bool,
+    pub history_selected: usize,
+    pub history_detail: Option<&'a AssessmentSubmission>,
+    pub evaluations: &'a [crate::database::repositories::AssessmentEvaluation],
+    pub scroll: u16,
     pub message: &'a str,
 }
 
@@ -662,10 +668,133 @@ pub fn render_assessments(
         } else {
             lines.push(Line::from("Attempt saved. No questions are available."));
         }
+    } else if let Some(submission) = view.history_detail {
+        lines.push(Line::from(Span::styled(
+            format!("Attempt {} · {}", submission.id, submission.status),
+            theme::title(),
+        )));
+        lines.push(Line::from(format!(
+            "Started: {} · Submitted: {}",
+            submission.started_at,
+            submission
+                .submitted_at
+                .as_deref()
+                .unwrap_or("not submitted")
+        )));
+        if let (Some(score), Some(max_score)) = (submission.score, submission.max_score) {
+            lines.push(Line::from(format!("Objective score: {score}/{max_score}")));
+        }
+        lines.push(Line::from(""));
+        if submission.answers.is_empty() {
+            lines.push(Line::from("No answers were saved for this attempt."));
+        } else {
+            for (question_id, answer) in &submission.answers {
+                lines.push(Line::from(format!(
+                    "Question {question_id} · Your answer: {answer}"
+                )));
+                if let Some(evaluation) = view
+                    .evaluations
+                    .iter()
+                    .find(|evaluation| evaluation.question_id == *question_id)
+                {
+                    lines.push(Line::from(format!(
+                        "{} evaluation · {} · confidence {}",
+                        match evaluation.evaluation_type {
+                            crate::database::repositories::EvaluationType::Ai => "AI",
+                            crate::database::repositories::EvaluationType::Deterministic => {
+                                "Deterministic"
+                            }
+                        },
+                        match evaluation.outcome {
+                            crate::database::repositories::EvaluationOutcome::Correct => "Correct",
+                            crate::database::repositories::EvaluationOutcome::Incorrect => {
+                                "Incorrect"
+                            }
+                            crate::database::repositories::EvaluationOutcome::Partial => {
+                                "Partially correct"
+                            }
+                            crate::database::repositories::EvaluationOutcome::Inconclusive => {
+                                "Inconclusive"
+                            }
+                        },
+                        match evaluation.confidence {
+                            crate::database::repositories::EvaluationConfidence::High => "high",
+                            crate::database::repositories::EvaluationConfidence::Medium => {
+                                "medium"
+                            }
+                            crate::database::repositories::EvaluationConfidence::Low => "low",
+                        }
+                    )));
+                    if let Some(score) = evaluation.score {
+                        lines.push(Line::from(format!("Score: {:.0}%", score * 100.0)));
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<
+                        crate::ai::assessment::EvaluationResponse,
+                    >(&evaluation.feedback)
+                    {
+                        lines.push(Line::from(format!(
+                            "Evaluation status: {:?}",
+                            parsed.status
+                        )));
+                        lines.push(Line::from(parsed.explanation));
+                        for item in parsed.mistakes {
+                            lines.push(Line::from(format!("Mistake: {item}")));
+                        }
+                        for item in parsed.missing_concepts {
+                            lines.push(Line::from(format!("Missing concept: {item}")));
+                        }
+                        for item in parsed.hints {
+                            lines.push(Line::from(format!("Hint: {item}")));
+                        }
+                    } else {
+                        lines.push(Line::from(evaluation.feedback.as_str()));
+                    }
+                } else {
+                    lines.push(Line::from("No evaluation is saved for this answer."));
+                }
+                lines.push(Line::from(""));
+            }
+        }
+        lines.push(Line::from(
+            "[E] Retry missing AI evaluation  [R] New attempt  Esc Back",
+        ));
+    } else if view.history_mode {
+        lines.push(Line::from(Span::styled(
+            "Saved attempt history",
+            theme::title(),
+        )));
+        if view.history.is_empty() {
+            lines.push(Line::from("No previous attempts are saved."));
+        } else {
+            lines.extend(view.history.iter().enumerate().map(|(index, attempt)| {
+                let prefix = if index == view.history_selected {
+                    "› "
+                } else {
+                    "  "
+                };
+                Line::from(format!(
+                    "{prefix}{} · {} · {} · {}",
+                    attempt.assessment_id,
+                    attempt.status,
+                    attempt
+                        .submitted_at
+                        .as_deref()
+                        .unwrap_or(&attempt.started_at),
+                    match (attempt.score, attempt.max_score) {
+                        (Some(score), Some(max)) => format!("{score}/{max}"),
+                        _ => "no total score".into(),
+                    }
+                ))
+            }));
+            lines.push(Line::from(""));
+            lines.push(Line::from(
+                "↑/↓ Select  Enter View answer and feedback  Esc Back",
+            ));
+        }
     } else if view.assessments.is_empty() {
         lines.push(Line::from("No assessments have been created."));
         lines.push(Line::from(
-            "Create an assessment from a lesson with Q. Manual-review UI is unavailable.",
+            "Open a lesson and press G to generate a quiz draft, or Q to create one manually.",
         ));
     } else {
         lines.extend(
@@ -686,11 +815,85 @@ pub fn render_assessments(
                 }),
         );
         lines.push(Line::from(""));
-        lines.push(Line::from("↑/↓ Select  Enter Start/Resume"));
+        lines.push(Line::from(
+            "↑/↓ Select  Enter Start/Resume  H History  G Generate quiz",
+        ));
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(view.message, theme::muted())));
-    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .scroll((view.scroll, 0)),
+        inner,
+    );
+    inner
+}
+
+pub fn render_assessment_draft(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    draft: &crate::ai::assessment::AssessmentDraft,
+    message: &str,
+    scroll: u16,
+) -> Rect {
+    let block = Block::default()
+        .title(" Assessment Draft · Not Saved ")
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        Line::from(Span::styled(draft.title.as_str(), theme::title())),
+        Line::from(format!(
+            "{} · {} question(s)",
+            draft.difficulty,
+            draft.questions.len()
+        )),
+        Line::from(draft.instructions.as_str()),
+        Line::from(""),
+    ];
+    for (index, question) in draft.questions.iter().enumerate() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{}. {} · {}",
+                index + 1,
+                question.question,
+                question.question_type
+            ),
+            theme::accent(),
+        )));
+        lines.extend(
+            question
+                .options
+                .iter()
+                .enumerate()
+                .map(|(option_index, option)| {
+                    Line::from(format!("  {}. {option}", option_index + 1))
+                }),
+        );
+        if let Some(answer) = &question.correct_answer {
+            lines.push(Line::from(format!("Correct answer: {answer}")));
+        }
+        lines.push(Line::from(format!(
+            "Objective: {}",
+            question.learning_objective
+        )));
+        lines.push(Line::from(format!("Rubric: {}", question.rubric)));
+        lines.push(Line::from(format!("Explanation: {}", question.explanation)));
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::from(
+        "[A] Approve and save  [R] Regenerate  [D] Discard  [Esc] Keep draft",
+    ));
+    lines.push(Line::from(message));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .scroll((scroll, 0)),
+        inner,
+    );
     inner
 }
 

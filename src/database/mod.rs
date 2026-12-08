@@ -197,7 +197,7 @@ mod tests {
             })
             .unwrap();
 
-        let mut session = database
+        let session = database
             .learning_sessions()
             .get_for_conversation("conversation-id")
             .unwrap()
@@ -206,10 +206,25 @@ mod tests {
             session.teaching_stage,
             repositories::TeachingStage::Explanation
         );
-        session.teaching_stage = session.teaching_stage.next();
+        assert!(
+            database
+                .learning_sessions()
+                .transition(
+                    "session-id",
+                    repositories::TeachingStage::UnderstandingCheck
+                )
+                .is_err()
+        );
+        database
+            .learning_sessions()
+            .mark_stage_completed("session-id")
+            .unwrap();
+        let mut session = database
+            .learning_sessions()
+            .transition("session-id", repositories::TeachingStage::Example)
+            .unwrap();
         session.current_exercise = "Explain an immutable borrow".into();
         session.awaiting_evaluation = true;
-        session.last_completed_step = "example".into();
         database.learning_sessions().update(&session).unwrap();
         drop(database);
 
@@ -222,6 +237,27 @@ mod tests {
         assert_eq!(resumed.teaching_stage, repositories::TeachingStage::Example);
         assert!(resumed.awaiting_evaluation);
         assert_eq!(resumed.current_exercise, "Explain an immutable borrow");
+        assert!(
+            database
+                .learning_sessions()
+                .transition("session-id", repositories::TeachingStage::Exercise)
+                .is_err()
+        );
+        database
+            .learning_sessions()
+            .mark_stage_completed("session-id")
+            .unwrap();
+        assert_eq!(
+            database
+                .learning_sessions()
+                .transition(
+                    "session-id",
+                    repositories::TeachingStage::UnderstandingCheck
+                )
+                .unwrap()
+                .teaching_stage,
+            repositories::TeachingStage::UnderstandingCheck
+        );
 
         let failed = database.transaction(|repositories| {
             repositories
@@ -1118,17 +1154,33 @@ mod tests {
                 evaluated_at: String::new(),
             })
             .unwrap();
+        database
+            .assessments()
+            .save_evaluation(&repositories::AssessmentEvaluation {
+                id: "evaluation-retry".into(),
+                submission_id: submission.id.clone(),
+                question_id: "evaluation-q".into(),
+                evaluation_type: repositories::EvaluationType::Ai,
+                outcome: repositories::EvaluationOutcome::Partial,
+                confidence: repositories::EvaluationConfidence::High,
+                score: Some(0.5),
+                feedback: "A successful retry replaced the previous evaluation.".into(),
+                evaluated_at: String::new(),
+            })
+            .unwrap();
 
         let history = database.assessments().history("evaluation-quiz").unwrap();
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].answers["evaluation-q"], answer);
+        let evaluations = database
+            .assessments()
+            .evaluations_for_submission(&submission.id)
+            .unwrap();
+        assert_eq!(evaluations.len(), 1);
+        assert_eq!(evaluations[0].id, "evaluation-1");
         assert_eq!(
-            database
-                .assessments()
-                .evaluations_for_submission(&submission.id)
-                .unwrap()[0]
-                .outcome,
-            repositories::EvaluationOutcome::Partial
+            evaluations[0].confidence,
+            repositories::EvaluationConfidence::High
         );
     }
 

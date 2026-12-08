@@ -60,6 +60,20 @@ impl TeachingStage {
             Self::Reinforcement | Self::Completed => Self::Completed,
         }
     }
+
+    pub fn allows_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Explanation, Self::Example)
+                | (Self::Example, Self::UnderstandingCheck)
+                | (Self::UnderstandingCheck, Self::Exercise)
+                | (Self::Exercise, Self::Evaluation)
+                | (Self::Evaluation, Self::Reinforcement)
+                | (Self::Reinforcement, Self::Exercise)
+                | (Self::Reinforcement, Self::Completed)
+                | (Self::Completed, Self::Explanation)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,6 +231,95 @@ impl<'connection> LearningSessionsRepository<'connection> {
             ],
         )?;
         Ok(changed != 0)
+    }
+
+    pub fn transition(
+        &self,
+        id: &str,
+        next: TeachingStage,
+    ) -> Result<LearningSession, DatabaseError> {
+        let mut session = self
+            .get(id)?
+            .ok_or_else(|| DatabaseError::InvalidData("Learning session does not exist".into()))?;
+        if !session.teaching_stage.allows_transition_to(next) {
+            return Err(DatabaseError::InvalidData(format!(
+                "Invalid teaching-stage transition: {} to {}",
+                session.teaching_stage.label(),
+                next.label()
+            )));
+        }
+        if session.last_completed_step != session.teaching_stage.label() {
+            return Err(DatabaseError::InvalidData(format!(
+                "The {} step has not been completed",
+                session.teaching_stage.label()
+            )));
+        }
+        session.teaching_stage = next;
+        if next == TeachingStage::Completed {
+            session.status = LearningSessionStatus::Completed;
+        } else {
+            session.status = LearningSessionStatus::Active;
+        }
+        session.awaiting_evaluation = false;
+        self.update(&session)?;
+        self.get(id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Learning session disappeared after transition".into())
+        })
+    }
+
+    pub fn mark_stage_completed(&self, id: &str) -> Result<LearningSession, DatabaseError> {
+        let mut session = self
+            .get(id)?
+            .ok_or_else(|| DatabaseError::InvalidData("Learning session does not exist".into()))?;
+        if matches!(
+            session.teaching_stage,
+            TeachingStage::Exercise | TeachingStage::Evaluation
+        ) {
+            return Err(DatabaseError::InvalidData(
+                "Exercise and evaluation steps require a saved answer and validated evaluation"
+                    .into(),
+            ));
+        }
+        session.last_completed_step = session.teaching_stage.label().to_string();
+        self.update(&session)?;
+        self.get(id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Learning session disappeared after completion".into())
+        })
+    }
+
+    pub fn mark_evaluation_pending(&self, id: &str) -> Result<LearningSession, DatabaseError> {
+        let mut session = self
+            .get(id)?
+            .ok_or_else(|| DatabaseError::InvalidData("Learning session does not exist".into()))?;
+        if session.teaching_stage != TeachingStage::Exercise {
+            return Err(DatabaseError::InvalidData(
+                "Only an active exercise can await evaluation".into(),
+            ));
+        }
+        session.awaiting_evaluation = true;
+        self.update(&session)?;
+        self.get(id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Learning session disappeared after submission".into())
+        })
+    }
+
+    pub fn complete_evaluated_exercise(&self, id: &str) -> Result<LearningSession, DatabaseError> {
+        let mut session = self
+            .get(id)?
+            .ok_or_else(|| DatabaseError::InvalidData("Learning session does not exist".into()))?;
+        if session.teaching_stage != TeachingStage::Exercise || !session.awaiting_evaluation {
+            return Err(DatabaseError::InvalidData(
+                "An active exercise with a saved answer is required before evaluation completion"
+                    .into(),
+            ));
+        }
+        session.last_completed_step = TeachingStage::Exercise.label().to_string();
+        self.update(&session)?;
+        let evaluation = self.transition(id, TeachingStage::Evaluation)?;
+        let mut reinforced = evaluation;
+        reinforced.last_completed_step = TeachingStage::Evaluation.label().to_string();
+        self.update(&reinforced)?;
+        self.transition(id, TeachingStage::Reinforcement)
     }
 }
 
