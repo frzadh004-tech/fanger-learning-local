@@ -23,6 +23,11 @@ pub fn articles() -> Vec<Article> {
             body: "The Academies screen reads the SQLite catalog. Enter opens the selected academy, course, module, chapter, or lesson; Escape returns. Press N to create and U to update at the current level. Ctrl+F searches the current list. X requests academy deletion and requires Y confirmation; academies with learning records cannot be deleted.",
         },
         Article {
+            category: "Learning System",
+            title: "Generate a course plan",
+            body: "Press W or choose What to Learn? from the sidebar, enter a topic, and press Enter. An enabled AI provider creates a progressive course outline that is saved transactionally in SQLite; malformed or incomplete AI output is reported and is not saved. Open a generated lesson and press T to discuss it with the AI Assistant. Generated lessons are briefs and exercises rather than full textbooks, and the app does not execute code or provide interactive labs.",
+        },
+        Article {
             category: "AI Assistant",
             title: "Create a provider",
             body: "Open Settings → AI & Models (or press P outside the chat), choose A, and complete the provider form. Configure a name, Local or Remote type, base URL, model ID, limits, and timeout. Press T on the Type field to switch provider kind; API keys are masked and saved in the system keyring.",

@@ -168,6 +168,44 @@ pub fn render_reader(
     );
 }
 
+pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, topic: &str, status: &str) {
+    let block = Block::default()
+        .title(" What do you need to learn? ")
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::BORDER));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "Describe a subject, goal, or skill.",
+            theme::title(),
+        )),
+        Line::from(""),
+        Line::from("Examples: Mathematics for AI · CPU architecture and computer math"),
+        Line::from("Programming from zero · Server administration · defensive security"),
+        Line::from(""),
+        Line::from(Span::styled(
+            "The AI will create a beginner-to-advanced course outline and save it in My Academies.",
+            theme::muted(),
+        )),
+        Line::from("Lessons can then be studied with the AI Assistant, one step at a time."),
+        Line::from(""),
+        Line::from(format!("Subject: {topic}_")),
+        Line::from(""),
+        Line::from(Span::styled(status, theme::accent())),
+        Line::from(""),
+        Line::from("Type your subject  Enter Create plan  Esc Back"),
+    ];
+    if topic.is_empty() {
+        lines.insert(
+            8,
+            Line::from(Span::styled("Enter a subject to begin.", theme::muted())),
+        );
+    }
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+}
+
 pub fn render_notes(
     frame: &mut ratatui::Frame,
     area: Rect,

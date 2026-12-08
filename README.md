@@ -14,6 +14,7 @@ cargo run
 - `Ctrl+F` — search the catalog (`Tutor` searches conversations)
 - `Ctrl+L` — resume the most recent unfinished lesson
 - `T` / `Ctrl+T` — AI Assistant
+- `W` — What to Learn? (generate a course plan with the active AI provider)
 - `D`, `A`, `C`, `F`, `S`, `G` — Dashboard, Academies, Learning, Search, Statistics, Settings
 - `?` — keyboard shortcuts
 - `Esc` — close an overlay, stop generation, or return to Dashboard
@@ -119,8 +120,14 @@ requires explicit `Y` confirmation; academies containing learning progress,
 notes, assessment attempts, or review records are protected from deletion.
 
 An empty catalog is not seeded automatically. Start with `N` on the Academies
-screen and add catalog structure as needed. Lesson creation stores metadata
-only; it does not generate lesson content.
+screen to create content manually, or press `W` to ask the active AI provider
+for a progressive course outline and save it transactionally to SQLite. Plans
+contain catalog structure and lesson briefs, not complete authored textbooks.
+Open a lesson and press `T` to ask the AI Assistant to teach it interactively;
+the tutor can explain concepts, guide coding attempts, diagnose submitted code,
+and quiz vocabulary. It does not execute code or provide an isolated lab
+environment. Security-related lessons are constrained to defensive and
+authorized learning.
 
 The database has a backward-compatible schema-v2 migration for structured
 lesson sections, bookmarks, assessments and submissions, review history,
