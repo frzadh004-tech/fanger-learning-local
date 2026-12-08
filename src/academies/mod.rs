@@ -116,6 +116,12 @@ impl Default for CatalogState {
 }
 
 impl CatalogState {
+    pub fn reset_to(&mut self, location: CatalogLocation) {
+        self.location = location;
+        self.selected = 0;
+        self.history.clear();
+    }
+
     pub fn view(&self, database: &Database, search: &str) -> Result<CatalogView, DatabaseError> {
         let (heading, mut items, context_details): (String, Vec<CatalogItem>, Vec<String>) =
             match &self.location {

@@ -52,6 +52,10 @@ mod tests {
         assert!(database.table_exists("academies").unwrap());
         assert!(database.table_exists("assessment_attempts").unwrap());
         assert!(database.table_exists("review_items").unwrap());
+        assert!(database.table_exists("lesson_sections").unwrap());
+        assert!(database.table_exists("assessments").unwrap());
+        assert!(database.table_exists("lesson_bookmarks").unwrap());
+        assert!(database.table_exists("catalog_fts").unwrap());
     }
 
     #[test]
@@ -82,6 +86,72 @@ mod tests {
                 .unwrap()
                 .title,
             "Computer Science"
+        );
+    }
+
+    #[test]
+    fn version_one_migration_preserves_existing_academic_and_learning_records() {
+        let temporary = TemporaryDatabase::new();
+        {
+            let connection = rusqlite::Connection::open(&temporary.path).unwrap();
+            connection
+                .execute_batch(migrations::INITIAL_SCHEMA)
+                .unwrap();
+            connection
+                .execute_batch(
+                    "INSERT INTO academies (id, code, title) VALUES ('a', 'CSE', 'Existing');
+                     INSERT INTO courses (id, academy_id, title) VALUES ('c', 'a', 'Course');
+                     INSERT INTO modules (id, course_id, title) VALUES ('m', 'c', 'Module');
+                     INSERT INTO chapters (id, module_id, title) VALUES ('ch', 'm', 'Chapter');
+                     INSERT INTO lessons (id, chapter_id, title, content)
+                         VALUES ('l', 'ch', 'Existing lesson', 'Existing body');
+                     INSERT INTO learning_progress (id, lesson_id, status)
+                         VALUES ('p', 'l', 'in_progress');
+                     INSERT INTO notes (id, lesson_id, title, content)
+                         VALUES ('n', 'l', 'Existing note', 'Keep this note');
+                     INSERT INTO assessment_attempts
+                         (id, lesson_id, assessment_type, score, max_score)
+                         VALUES ('attempt', 'l', 'quiz', 1, 1);
+                     INSERT INTO review_items (id, lesson_id, due_at)
+                         VALUES ('review', 'l', '2099-01-01T00:00:00Z');",
+                )
+                .unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+        }
+
+        let database = Database::open(&temporary.path).unwrap();
+        assert_eq!(database.schema_version().unwrap(), 2);
+        assert_eq!(
+            database.lessons().get("l").unwrap().unwrap().content,
+            "Existing body"
+        );
+        assert_eq!(
+            database.notes().get("n").unwrap().unwrap().content,
+            "Keep this note"
+        );
+        assert_eq!(
+            database
+                .progress()
+                .get_for_lesson("l")
+                .unwrap()
+                .unwrap()
+                .status,
+            repositories::ProgressStatus::InProgress
+        );
+        let attempts: i64 = database
+            .connection
+            .query_row("SELECT COUNT(*) FROM assessment_attempts", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(attempts, 1);
+        assert!(
+            database
+                .search()
+                .search("Existing", 10)
+                .unwrap()
+                .iter()
+                .any(|result| result.entity_type == "lesson" && result.entity_id == "l")
         );
     }
 
@@ -529,5 +599,295 @@ mod tests {
             database.lessons().list_for_chapter("ch1").unwrap()[0].id,
             "l1"
         );
+    }
+
+    fn create_learning_hierarchy(database: &Database) {
+        database
+            .academies()
+            .create(&repositories::Academy::new("a", "CSE", "CS", "Systems"))
+            .unwrap();
+        database
+            .courses()
+            .create(&repositories::Course::new("c", "a", "Rust"))
+            .unwrap();
+        database
+            .modules()
+            .create(&repositories::LearningModule::new("m", "c", "Ownership"))
+            .unwrap();
+        database
+            .chapters()
+            .create(&repositories::Chapter::new("ch", "m", "Borrowing"))
+            .unwrap();
+        database
+            .lessons()
+            .create(&repositories::Lesson::new("l", "ch", "References"))
+            .unwrap();
+    }
+
+    #[test]
+    fn structured_lesson_sections_progress_bookmarks_and_notes_persist_after_reopen() {
+        let temporary = TemporaryDatabase::new();
+        {
+            let database = Database::open(&temporary.path).unwrap();
+            create_learning_hierarchy(&database);
+            let mut lesson = database.lessons().get("l").unwrap().unwrap();
+            lesson.description = "Reference semantics".into();
+            lesson.difficulty = "intermediate".into();
+            lesson.prerequisites = vec!["ownership-intro".into()];
+            lesson.objectives = vec!["Explain borrowing".into()];
+            database.lessons().update(&lesson).unwrap();
+            database
+                .lesson_sections()
+                .create(&repositories::LessonSection {
+                    id: "s1".into(),
+                    lesson_id: "l".into(),
+                    title: "Borrowing explanation".into(),
+                    section_type: repositories::LessonSectionType::Text,
+                    content: "Borrowing uses references.".into(),
+                    position: 0,
+                })
+                .unwrap();
+            database
+                .lesson_sections()
+                .create(&repositories::LessonSection {
+                    id: "s2".into(),
+                    lesson_id: "l".into(),
+                    title: "Code sample".into(),
+                    section_type: repositories::LessonSectionType::Code,
+                    content: "let value = &owner;".into(),
+                    position: 1,
+                })
+                .unwrap();
+            database.progress().save_checkpoint("l", 1, 120).unwrap();
+            database
+                .bookmarks()
+                .create(&repositories::Bookmark {
+                    id: "b1".into(),
+                    lesson_id: "l".into(),
+                    section_id: Some("s2".into()),
+                    title: "Borrowing code".into(),
+                    created_at: String::new(),
+                })
+                .unwrap();
+            database
+                .notes()
+                .create(&repositories::Note::new(
+                    "n1",
+                    "l",
+                    "My note",
+                    "A saved local note",
+                ))
+                .unwrap();
+        }
+
+        let database = Database::open(&temporary.path).unwrap();
+        let lesson = database.lessons().get("l").unwrap().unwrap();
+        assert_eq!(lesson.description, "Reference semantics");
+        assert_eq!(lesson.difficulty, "intermediate");
+        assert_eq!(lesson.prerequisites, vec!["ownership-intro"]);
+        assert_eq!(lesson.objectives, vec!["Explain borrowing"]);
+        let sections = database.lesson_sections().list_for_lesson("l").unwrap();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(
+            sections[1].section_type,
+            repositories::LessonSectionType::Code
+        );
+        let progress = database.progress().get_for_lesson("l").unwrap().unwrap();
+        assert_eq!(progress.status, repositories::ProgressStatus::InProgress);
+        assert_eq!(progress.last_section_position, 1);
+        assert_eq!(progress.last_position, Some(120));
+        assert_eq!(
+            database.bookmarks().list_for_lesson("l").unwrap()[0].section_id,
+            Some("s2".into())
+        );
+        assert!(
+            database
+                .bookmarks()
+                .create(&repositories::Bookmark {
+                    id: "duplicate-bookmark".into(),
+                    lesson_id: "l".into(),
+                    section_id: Some("s2".into()),
+                    title: "Duplicate location".into(),
+                    created_at: String::new(),
+                })
+                .is_err()
+        );
+        assert!(database.lesson_sections().delete("s2").is_err());
+        assert!(database.lesson_sections().delete("s1").unwrap());
+        assert!(database.lesson_sections().get("s1").unwrap().is_none());
+        assert_eq!(database.notes().list_for_lesson("l").unwrap().len(), 1);
+        assert_eq!(
+            database.progress().most_recent_incomplete_lesson().unwrap(),
+            Some("l".into())
+        );
+    }
+
+    #[test]
+    fn progress_completion_reopen_and_course_totals_use_persisted_evidence() {
+        let temporary = TemporaryDatabase::new();
+        let database = Database::open(&temporary.path).unwrap();
+        create_learning_hierarchy(&database);
+        database
+            .lessons()
+            .create(&repositories::Lesson::new("l2", "ch", "Lifetimes"))
+            .unwrap();
+
+        let completed = database.progress().mark_completed("l").unwrap();
+        assert_eq!(completed.status, repositories::ProgressStatus::Completed);
+        assert!(completed.completed_at.is_some());
+        assert_eq!(database.progress().course_completion("c").unwrap(), (2, 1));
+        assert_eq!(
+            database.progress().most_recent_incomplete_lesson().unwrap(),
+            None
+        );
+        let reopened = database.progress().start_or_reopen("l").unwrap();
+        assert_eq!(reopened.status, repositories::ProgressStatus::InProgress);
+        assert!(reopened.completed_at.is_none());
+        assert_eq!(
+            database.progress().most_recent_incomplete_lesson().unwrap(),
+            Some("l".into())
+        );
+        assert_eq!(database.progress().course_completion("c").unwrap(), (2, 0));
+    }
+
+    #[test]
+    fn assessment_grades_objective_answers_and_defers_subjective_questions() {
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let temporary = TemporaryDatabase::new();
+        let database = Database::open(&temporary.path).unwrap();
+        create_learning_hierarchy(&database);
+        database
+            .assessments()
+            .create(&repositories::Assessment {
+                id: "quiz".into(),
+                title: "Reference check".into(),
+                instructions: "Answer from lesson material.".into(),
+                scope: repositories::AssessmentScope::Lesson("l".into()),
+                difficulty: "beginner".into(),
+                passing_score: 0.7,
+                time_limit_minutes: None,
+                final_mode: false,
+            })
+            .unwrap();
+        database
+            .assessments()
+            .create_question(&repositories::AssessmentQuestion {
+                id: "q1".into(),
+                assessment_id: "quiz".into(),
+                question_type: repositories::QuestionType::SingleChoice,
+                prompt: "Correct answer?".into(),
+                options: vec![json!("A"), json!("B")],
+                correct_answer: Some(json!("B")),
+                explanation: "B follows the lesson.".into(),
+                points: 2.0,
+                requires_manual_review: false,
+                position: 0,
+            })
+            .unwrap();
+        database
+            .assessments()
+            .create_question(&repositories::AssessmentQuestion {
+                id: "q2".into(),
+                assessment_id: "quiz".into(),
+                question_type: repositories::QuestionType::ShortAnswer,
+                prompt: "Explain why.".into(),
+                options: Vec::new(),
+                correct_answer: None,
+                explanation: "Requires a human reviewer.".into(),
+                points: 3.0,
+                requires_manual_review: false,
+                position: 1,
+            })
+            .unwrap();
+        let attempt = database.assessments().start_submission("quiz").unwrap();
+        database
+            .assessments()
+            .save_answer(&attempt.id, "q1", json!("B"))
+            .unwrap();
+        database
+            .assessments()
+            .save_answer(&attempt.id, "q2", json!("Detailed user answer"))
+            .unwrap();
+        let result = database.assessments().submit(&attempt.id).unwrap();
+        assert_eq!(result.score, 2.0);
+        assert_eq!(result.max_score, 5.0);
+        assert!(result.pending_manual_review);
+        assert_eq!(
+            database
+                .assessments()
+                .get_submission(&attempt.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending_manual"
+        );
+        let mut manual_points = HashMap::new();
+        manual_points.insert("q2".into(), 2.5);
+        let graded = database
+            .assessments()
+            .complete_manual_review(&attempt.id, &manual_points)
+            .unwrap();
+        assert_eq!(graded.score, 4.5);
+        assert!(!graded.pending_manual_review);
+        assert_eq!(
+            database.assessments().history("quiz").unwrap()[0]
+                .score
+                .unwrap(),
+            4.5
+        );
+    }
+
+    #[test]
+    fn review_scheduler_persists_quality_and_computed_due_dates() {
+        let temporary = TemporaryDatabase::new();
+        let database = Database::open(&temporary.path).unwrap();
+        create_learning_hierarchy(&database);
+        database
+            .reviews()
+            .create_for_lesson("review-l", "l", "Borrowing references")
+            .unwrap();
+        let due = database.reviews().due(10).unwrap();
+        assert_eq!(due.len(), 1);
+        let scheduled = database.reviews().record_quality("review-l", 5).unwrap();
+        assert_eq!(scheduled.last_quality, Some(5));
+        assert_eq!(scheduled.interval_days, 1);
+        assert_eq!(database.reviews().history("review-l").unwrap().len(), 1);
+        assert!(database.reviews().due(10).unwrap().is_empty());
+        assert!(database.reviews().record_quality("review-l", 9).is_err());
+    }
+
+    #[test]
+    fn full_text_search_indexes_curriculum_sections_and_notes() {
+        let temporary = TemporaryDatabase::new();
+        let database = Database::open(&temporary.path).unwrap();
+        create_learning_hierarchy(&database);
+        database
+            .lesson_sections()
+            .create(&repositories::LessonSection {
+                id: "s".into(),
+                lesson_id: "l".into(),
+                title: "Borrowing section".into(),
+                section_type: repositories::LessonSectionType::Text,
+                content: "A unique queryphrase appears here.".into(),
+                position: 0,
+            })
+            .unwrap();
+        database
+            .notes()
+            .create(&repositories::Note::new(
+                "note",
+                "l",
+                "Personal memo",
+                "remember zebra-motif",
+            ))
+            .unwrap();
+        let section_results = database.search().search("queryphrase", 10).unwrap();
+        assert!(section_results.iter().any(|result| {
+            result.entity_type == "section" && result.lesson_id.as_deref() == Some("l")
+        }));
+        let note_results = database.search().search("zebra-motif", 10).unwrap();
+        assert_eq!(note_results[0].entity_type, "note");
     }
 }

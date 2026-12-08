@@ -42,6 +42,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+static NEXT_ACADEMIC_UI_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub(crate) enum ChatEvent {
     Delta {
         conversation_id: String,
@@ -60,6 +62,38 @@ pub(crate) enum ChatEvent {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct NoteForm {
+    pub id: Option<String>,
+    pub lesson_id: String,
+    pub title: String,
+    pub content: String,
+    pub active_field: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct SectionForm {
+    pub id: Option<String>,
+    pub lesson_id: String,
+    pub title: String,
+    pub type_index: usize,
+    pub content: String,
+    pub active_field: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssessmentForm {
+    pub id: String,
+    pub lesson_id: String,
+    pub title: String,
+    pub prompt: String,
+    pub options: String,
+    pub correct_answer: String,
+    pub explanation: String,
+    pub question_type: usize,
+    pub active_field: usize,
+}
+
 pub struct App {
     database: Database,
     pub screen: Screen,
@@ -67,10 +101,25 @@ pub struct App {
     pub palette_open: bool,
     pub help_open: bool,
     pub search_open: bool,
+    pub search_return_screen: Screen,
     pub catalog_state: CatalogState,
     pub catalog_list_rect: Rect,
     pub catalog_list_offset: usize,
     pub catalog_form_rect: Rect,
+    pub workspace_selected: usize,
+    pub active_lesson_id: Option<String>,
+    pub reader_section_selected: usize,
+    pub reader_scroll: u16,
+    pub note_form: Option<NoteForm>,
+    pub section_form: Option<SectionForm>,
+    pub academic_dialog_rect: Rect,
+    pub pending_note_delete: Option<String>,
+    pub pending_section_delete: Option<String>,
+    pub active_assessment: Option<crate::database::repositories::AssessmentSubmission>,
+    pub assessment_form: Option<AssessmentForm>,
+    pub assessment_question_selected: usize,
+    pub assessment_answer: String,
+    pub assessment_form_rect: Rect,
     pub search: String,
     pub palette_input: String,
     pub message: String,
@@ -122,10 +171,25 @@ impl App {
             palette_open: false,
             help_open: false,
             search_open: false,
+            search_return_screen: Screen::Dashboard,
             catalog_state: CatalogState::default(),
             catalog_list_rect: Rect::new(0, 0, 0, 0),
             catalog_list_offset: 0,
             catalog_form_rect: Rect::new(0, 0, 0, 0),
+            workspace_selected: 0,
+            active_lesson_id: None,
+            reader_section_selected: 0,
+            reader_scroll: 0,
+            note_form: None,
+            section_form: None,
+            academic_dialog_rect: Rect::new(0, 0, 0, 0),
+            pending_note_delete: None,
+            pending_section_delete: None,
+            active_assessment: None,
+            assessment_form: None,
+            assessment_question_selected: 0,
+            assessment_answer: String::new(),
+            assessment_form_rect: Rect::new(0, 0, 0, 0),
             search: String::new(),
             palette_input: String::new(),
             message: "Ready".into(),
@@ -443,23 +507,14 @@ fn delete_last_message(app: &mut App) {
 fn toggle_setting(settings: &mut crate::settings::Settings, selected: usize) -> bool {
     match selected {
         0 => settings.notifications = !settings.notifications,
-        1 => {
-            settings.theme = if settings.theme == "Fanger Dark" {
-                "Fanger Light".into()
-            } else {
-                "Fanger Dark".into()
-            }
-        }
-        2 => settings.compact_layout = !settings.compact_layout,
-        3 => settings.mouse_enabled = !settings.mouse_enabled,
-        7 => {
+        1 => settings.compact_layout = !settings.compact_layout,
+        3 => {
             settings.max_history = if settings.max_history >= 200 {
                 100
             } else {
                 settings.max_history + 100
             }
         }
-        8 => settings.ai_startup_status = !settings.ai_startup_status,
         _ => return false,
     }
     true
@@ -475,14 +530,10 @@ fn send_chat(app: &mut App) {
         app.chat_status = "Enter a message first".into();
         return;
     }
-    let selected_id = app.provider_store.active_provider.clone().or_else(|| {
-        app.provider_store
-            .providers
-            .iter()
-            .find(|p| p.is_default)
-            .map(|p| p.id.clone())
-    });
-    let Some(provider) = selected_id
+    let Some(provider) = app
+        .provider_store
+        .active_provider
+        .as_deref()
         .and_then(|id| {
             app.provider_store
                 .providers
@@ -490,9 +541,16 @@ fn send_chat(app: &mut App) {
                 .find(|p| p.id == id)
                 .cloned()
         })
-        .or_else(|| app.provider_store.providers.first().cloned())
+        .or_else(|| {
+            app.provider_store
+                .providers
+                .iter()
+                .find(|provider| provider.is_default)
+                .cloned()
+        })
     else {
-        app.chat_status = "No AI provider configured".into();
+        app.chat_status =
+            "No AI provider configured. Press P or Ctrl+K and choose AI & Models.".into();
         return;
     };
     if !provider.enabled {
@@ -777,6 +835,33 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
             }
         }
         MouseEventKind::Down(_) => {
+            if app.note_form.is_some()
+                && interaction::contains(app.academic_dialog_rect, column, row)
+            {
+                if let Some(form) = app.note_form.as_mut() {
+                    form.active_field =
+                        row.saturating_sub(app.academic_dialog_rect.y + 2).min(1) as usize;
+                }
+                return;
+            }
+            if app.section_form.is_some()
+                && interaction::contains(app.academic_dialog_rect, column, row)
+            {
+                if let Some(form) = app.section_form.as_mut() {
+                    form.active_field =
+                        row.saturating_sub(app.academic_dialog_rect.y + 2).min(2) as usize;
+                }
+                return;
+            }
+            if app.assessment_form.is_some()
+                && interaction::contains(app.assessment_form_rect, column, row)
+            {
+                if let Some(form) = app.assessment_form.as_mut() {
+                    form.active_field =
+                        row.saturating_sub(app.assessment_form_rect.y + 1).min(4) as usize;
+                }
+                return;
+            }
             if app.catalog_state.form.is_some()
                 && interaction::contains(app.catalog_form_rect, column, row)
             {
@@ -848,33 +933,28 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 return;
             }
             if app.sidebar_rect.width > 0 && interaction::contains(app.sidebar_rect, column, row) {
-                let y = row.saturating_sub(app.sidebar_rect.y + 3);
-                let screen = match y {
-                    0..=2 if y == 0 => Some(Screen::Dashboard),
-                    1..=2 if y == 1 => Some(Screen::ContinueLearning),
-                    2..=2 if y == 2 => Some(Screen::Academies),
-                    _ => None,
-                };
-                if let Some(screen) = screen {
+                let item = row.saturating_sub(app.sidebar_rect.y + 2) as usize;
+                let screens = [
+                    Screen::Dashboard,
+                    Screen::Academies,
+                    Screen::ContinueLearning,
+                    Screen::Tutor,
+                    Screen::Search,
+                    Screen::Statistics,
+                    Screen::Settings,
+                    Screen::Help,
+                ];
+                if let Some(screen) = screens.get(item).copied() {
                     app.screen = screen;
+                    if screen == Screen::Search {
+                        app.search_return_screen = Screen::Dashboard;
+                        app.search_open = true;
+                        app.search.clear();
+                    }
                     return;
                 }
-                let y = y.saturating_sub(5);
-                let screen = match y {
-                    0 => Some(Screen::Labs),
-                    1 => Some(Screen::Examinations),
-                    2 => Some(Screen::Tutor),
-                    3 => Some(Screen::Statistics),
-                    4 => Some(Screen::Settings),
-                    5 => Some(Screen::Providers),
-                    6 => Some(Screen::Help),
-                    _ => None,
-                };
-                if let Some(screen) = screen {
-                    app.screen = screen;
-                }
             }
-            if app.screen == Screen::Providers {
+            if app.screen == Screen::Providers && !app.provider_form_open {
                 provider_click(app, column, row);
             }
         }
@@ -891,6 +971,665 @@ fn move_catalog_selection(app: &mut App, delta: isize) {
     }
 }
 
+fn open_resume_lesson(app: &mut App) {
+    match app.database.progress().most_recent_incomplete_lesson() {
+        Ok(Some(lesson_id)) => open_lesson(app, lesson_id),
+        Ok(None) => {
+            app.active_lesson_id = None;
+            app.screen = Screen::ContinueLearning;
+            app.message = "No active lesson to resume. Choose a lesson in Academies.".into();
+        }
+        Err(error) => {
+            app.screen = Screen::ContinueLearning;
+            app.message = format!("Could not find an active lesson: {error}");
+        }
+    }
+}
+
+fn open_lesson(app: &mut App, lesson_id: String) {
+    match app.database.progress().start_or_reopen(&lesson_id) {
+        Ok(progress) => {
+            app.active_lesson_id = Some(lesson_id);
+            app.reader_section_selected = progress.last_section_position.max(0) as usize;
+            app.reader_scroll = progress.last_position.unwrap_or(0).max(0) as u16;
+            app.screen = Screen::ContinueLearning;
+            app.message.clear();
+        }
+        Err(error) => {
+            app.message = format!("Could not open lesson: {error}");
+        }
+    }
+}
+
+fn move_reader_section(app: &mut App, delta: isize) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    match app.database.lesson_sections().list_for_lesson(lesson_id) {
+        Ok(sections) if sections.is_empty() => {
+            app.reader_scroll = if delta < 0 {
+                app.reader_scroll.saturating_sub(1)
+            } else {
+                app.reader_scroll.saturating_add(1)
+            };
+        }
+        Ok(sections) => {
+            let selected = if delta < 0 {
+                app.reader_section_selected
+                    .saturating_sub(delta.unsigned_abs())
+            } else {
+                app.reader_section_selected
+                    .saturating_add(delta as usize)
+                    .min(sections.len() - 1)
+            };
+            app.reader_section_selected = selected;
+            app.reader_scroll = 0;
+            let result = app.database.transaction(|repositories| {
+                repositories
+                    .progress()
+                    .save_checkpoint(lesson_id, selected as i64, 0)?;
+                Ok(())
+            });
+            if let Err(error) = result {
+                app.message = format!("Could not save reading position: {error}");
+            }
+        }
+        Err(error) => app.message = format!("Could not load lesson sections: {error}"),
+    }
+}
+
+fn create_note_form(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.clone() else {
+        app.message = "Open a lesson before creating a note".into();
+        return;
+    };
+    app.note_form = Some(NoteForm {
+        id: None,
+        lesson_id,
+        title: String::new(),
+        content: String::new(),
+        active_field: 0,
+    });
+}
+
+fn create_section_form(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.clone() else {
+        app.message = "Open a lesson before adding a section".into();
+        return;
+    };
+    app.section_form = Some(SectionForm {
+        id: None,
+        lesson_id,
+        title: String::new(),
+        type_index: 0,
+        content: String::new(),
+        active_field: 0,
+    });
+}
+
+fn edit_selected_section(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    match app.database.lesson_sections().list_for_lesson(lesson_id) {
+        Ok(sections) => {
+            if let Some(section) = sections.get(app.reader_section_selected) {
+                let type_index = section_type_index(section.section_type);
+                app.section_form = Some(SectionForm {
+                    id: Some(section.id.clone()),
+                    lesson_id: section.lesson_id.clone(),
+                    title: section.title.clone(),
+                    type_index,
+                    content: section.content.clone(),
+                    active_field: 0,
+                });
+            } else {
+                app.message = "Select a lesson section to edit".into();
+            }
+        }
+        Err(error) => app.message = format!("Could not load section: {error}"),
+    }
+}
+
+fn request_section_delete(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    match app.database.lesson_sections().list_for_lesson(lesson_id) {
+        Ok(sections) => {
+            app.pending_section_delete = sections
+                .get(app.reader_section_selected)
+                .map(|section| section.id.clone());
+            if app.pending_section_delete.is_some() {
+                app.message = "Delete selected section? Y confirm · any other key cancels".into();
+            } else {
+                app.message = "No section is selected".into();
+            }
+        }
+        Err(error) => app.message = format!("Could not load section: {error}"),
+    }
+}
+
+fn section_from_form(
+    form: &SectionForm,
+    position: i64,
+) -> crate::database::repositories::LessonSection {
+    use crate::database::repositories::{LessonSection, LessonSectionType};
+
+    let section_type = match form.type_index % 10 {
+        0 => LessonSectionType::Text,
+        1 => LessonSectionType::Code,
+        2 => LessonSectionType::TerminalLab,
+        3 => LessonSectionType::Math,
+        4 => LessonSectionType::Formula,
+        5 => LessonSectionType::Table,
+        6 => LessonSectionType::Resource,
+        7 => LessonSectionType::Exercise,
+        8 => LessonSectionType::Quiz,
+        _ => LessonSectionType::Summary,
+    };
+    LessonSection {
+        id: form
+            .id
+            .clone()
+            .unwrap_or_else(|| new_academic_id("section")),
+        lesson_id: form.lesson_id.clone(),
+        title: form.title.trim().to_string(),
+        section_type,
+        content: form.content.clone(),
+        position,
+    }
+}
+
+fn section_type_index(section_type: crate::database::repositories::LessonSectionType) -> usize {
+    use crate::database::repositories::LessonSectionType::*;
+    match section_type {
+        Text => 0,
+        Code => 1,
+        TerminalLab => 2,
+        Math => 3,
+        Formula => 4,
+        Table => 5,
+        Resource => 6,
+        Exercise => 7,
+        Quiz => 8,
+        Summary => 9,
+    }
+}
+
+fn toggle_lesson_bookmark(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    let sections = match app.database.lesson_sections().list_for_lesson(lesson_id) {
+        Ok(sections) => sections,
+        Err(error) => {
+            app.message = format!("Could not load sections: {error}");
+            return;
+        }
+    };
+    let section_id = sections
+        .get(app.reader_section_selected)
+        .map(|section| section.id.clone());
+    let bookmarks = match app.database.bookmarks().list_for_lesson(lesson_id) {
+        Ok(bookmarks) => bookmarks,
+        Err(error) => {
+            app.message = format!("Could not load bookmarks: {error}");
+            return;
+        }
+    };
+    if let Some(bookmark) = bookmarks
+        .iter()
+        .find(|bookmark| bookmark.section_id == section_id)
+    {
+        app.message = match app.database.bookmarks().delete(&bookmark.id) {
+            Ok(true) => "Bookmark removed".into(),
+            Ok(false) => "Bookmark was not found".into(),
+            Err(error) => format!("Bookmark delete failed: {error}"),
+        };
+        return;
+    }
+    let title = sections
+        .get(app.reader_section_selected)
+        .map_or_else(|| "Lesson".to_string(), |section| section.title.clone());
+    app.message = match app
+        .database
+        .bookmarks()
+        .create(&crate::database::repositories::Bookmark {
+            id: new_academic_id("bookmark"),
+            lesson_id: lesson_id.to_string(),
+            section_id,
+            title,
+            created_at: String::new(),
+        }) {
+        Ok(()) => "Bookmark saved".into(),
+        Err(error) => format!("Bookmark save failed: {error}"),
+    };
+}
+
+fn add_lesson_review(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    match app.database.reviews().get_for_lesson(lesson_id) {
+        Ok(Some(_)) => app.message = "A review item already exists for this lesson".into(),
+        Ok(None) => {
+            let lesson = app.database.lessons().get(lesson_id);
+            let lesson = match lesson {
+                Ok(Some(lesson)) => lesson,
+                Ok(None) => {
+                    app.message = "Lesson no longer exists".into();
+                    return;
+                }
+                Err(error) => {
+                    app.message = format!("Could not load lesson: {error}");
+                    return;
+                }
+            };
+            let sections = match app.database.lesson_sections().list_for_lesson(lesson_id) {
+                Ok(sections) => sections,
+                Err(error) => {
+                    app.message = format!("Could not inspect lesson content: {error}");
+                    return;
+                }
+            };
+            let meaningful = !lesson.content.trim().is_empty()
+                || !lesson.objectives.is_empty()
+                || !sections.is_empty();
+            if !meaningful {
+                app.message = "Add lesson content before adding it to review".into();
+                return;
+            }
+            app.message = match app.database.reviews().create_for_lesson(
+                &new_academic_id("review"),
+                lesson_id,
+                &lesson.title,
+            ) {
+                Ok(()) => "Lesson added to review queue".into(),
+                Err(error) => format!("Could not create review item: {error}"),
+            };
+        }
+        Err(error) => app.message = format!("Could not check review queue: {error}"),
+    }
+}
+
+fn record_review_quality(app: &mut App, quality: i64) {
+    match app.database.reviews().due(500) {
+        Ok(reviews) => {
+            if let Some(review) = reviews.get(app.workspace_selected) {
+                match app.database.reviews().record_quality(&review.id, quality) {
+                    Ok(_) => {
+                        app.message = "Review rating saved and next date scheduled".into();
+                        app.workspace_selected = 0;
+                    }
+                    Err(error) => app.message = format!("Could not save review: {error}"),
+                }
+            }
+        }
+        Err(error) => app.message = format!("Could not load review queue: {error}"),
+    }
+}
+
+fn move_lesson(app: &mut App, delta: isize) {
+    let Some(lesson_id) = app.active_lesson_id.as_deref() else {
+        return;
+    };
+    let lesson = match app.database.lessons().get(lesson_id) {
+        Ok(Some(lesson)) => lesson,
+        Ok(None) => {
+            app.message = "Lesson no longer exists".into();
+            return;
+        }
+        Err(error) => {
+            app.message = format!("Could not load lesson: {error}");
+            return;
+        }
+    };
+    match app.database.lessons().list_for_chapter(&lesson.chapter_id) {
+        Ok(lessons) => {
+            if let Some(current) = lessons.iter().position(|item| item.id == lesson_id) {
+                let next = if delta < 0 {
+                    current.checked_sub(delta.unsigned_abs())
+                } else {
+                    current.checked_add(delta as usize)
+                };
+                if let Some(next) = next.and_then(|index| lessons.get(index)) {
+                    open_lesson(app, next.id.clone());
+                }
+            }
+        }
+        Err(error) => app.message = format!("Could not load neighboring lessons: {error}"),
+    }
+}
+
+fn create_assessment_form(app: &mut App) {
+    let Some(lesson_id) = app.active_lesson_id.clone() else {
+        app.message = "Open a lesson before creating a quiz".into();
+        return;
+    };
+    app.assessment_form = Some(AssessmentForm {
+        id: new_academic_id("assessment"),
+        lesson_id,
+        title: String::new(),
+        prompt: String::new(),
+        options: String::new(),
+        correct_answer: String::new(),
+        explanation: String::new(),
+        question_type: 0,
+        active_field: 0,
+    });
+}
+
+fn save_assessment_form(app: &mut App, form: &AssessmentForm) -> Result<(), String> {
+    use crate::database::repositories::{
+        Assessment, AssessmentQuestion, AssessmentScope, QuestionType,
+    };
+    use serde_json::Value;
+
+    if form.title.trim().is_empty() || form.prompt.trim().is_empty() {
+        return Err("Assessment title and question prompt are required".into());
+    }
+    let question_type = match form.question_type {
+        0 => QuestionType::SingleChoice,
+        1 => QuestionType::MultipleChoice,
+        2 => QuestionType::TrueFalse,
+        3 => QuestionType::ShortAnswer,
+        4 => QuestionType::Code,
+        5 => QuestionType::FillBlank,
+        _ => QuestionType::Mathematical,
+    };
+    let options = if form.options.trim().is_empty() {
+        Vec::new()
+    } else {
+        form.options
+            .lines()
+            .map(|option| Value::String(option.trim().to_string()))
+            .collect()
+    };
+    let correct_answer = if form.correct_answer.trim().is_empty() {
+        None
+    } else if question_type == QuestionType::MultipleChoice {
+        Some(
+            serde_json::from_str(&form.correct_answer)
+                .map_err(|error| format!("Multiple-choice answer must be a JSON array: {error}"))?,
+        )
+    } else {
+        Some(Value::String(form.correct_answer.trim().to_string()))
+    };
+    let question_id = format!("{}-q1", form.id);
+    app.database
+        .transaction(|repositories| {
+            repositories.assessments().create(&Assessment {
+                id: form.id.clone(),
+                title: form.title.trim().to_string(),
+                instructions: "Answer each question; subjective responses are reviewed manually."
+                    .into(),
+                scope: AssessmentScope::Lesson(form.lesson_id.clone()),
+                difficulty: "beginner".into(),
+                passing_score: 0.7,
+                time_limit_minutes: None,
+                final_mode: false,
+            })?;
+            repositories
+                .assessments()
+                .create_question(&AssessmentQuestion {
+                    id: question_id,
+                    assessment_id: form.id.clone(),
+                    question_type,
+                    prompt: form.prompt.trim().to_string(),
+                    options,
+                    correct_answer,
+                    explanation: form.explanation.clone(),
+                    points: 1.0,
+                    requires_manual_review: matches!(
+                        question_type,
+                        QuestionType::ShortAnswer | QuestionType::Code | QuestionType::Mathematical
+                    ),
+                    position: 0,
+                })?;
+            Ok(())
+        })
+        .map_err(|error| error.to_string())
+}
+
+fn handle_assessment_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Result<()> {
+    if let Some(attempt) = app.active_assessment.clone() {
+        match code {
+            KeyCode::Esc => {
+                app.active_assessment = None;
+                app.assessment_answer.clear();
+                app.message = "Attempt saved; resume it from the assessment list".into();
+            }
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                app.assessment_answer.push('\n');
+            }
+            KeyCode::Enter => {
+                let questions = app
+                    .database
+                    .assessments()
+                    .questions(&attempt.assessment_id)
+                    .map_err(io::Error::other)?;
+                let Some(question) = questions.get(app.assessment_question_selected) else {
+                    app.message = "Assessment contains no questions".into();
+                    return Ok(());
+                };
+                if attempt.answers.contains_key(&question.id) {
+                    if app.assessment_question_selected + 1 < questions.len() {
+                        app.assessment_question_selected += 1;
+                        app.assessment_answer.clear();
+                        app.message =
+                            "This answer is already saved; moved to the next question".into();
+                    } else {
+                        app.message = "All answers saved. Press S to submit.".into();
+                    }
+                    return Ok(());
+                }
+                let answer = match question.question_type {
+                    crate::database::repositories::QuestionType::MultipleChoice => {
+                        match serde_json::from_str(&app.assessment_answer) {
+                            Ok(value) => value,
+                            Err(error) => {
+                                app.message =
+                                    format!("Enter multiple choice as JSON array: {error}");
+                                return Ok(());
+                            }
+                        }
+                    }
+                    crate::database::repositories::QuestionType::TrueFalse => {
+                        match app.assessment_answer.trim().to_lowercase().as_str() {
+                            "true" | "t" | "yes" | "y" => serde_json::Value::Bool(true),
+                            "false" | "f" | "no" | "n" => serde_json::Value::Bool(false),
+                            _ => {
+                                app.message = "Enter true or false".into();
+                                return Ok(());
+                            }
+                        }
+                    }
+                    _ => serde_json::Value::String(app.assessment_answer.trim().to_string()),
+                };
+                if app.assessment_answer.trim().is_empty() {
+                    app.message = "Enter an answer before saving".into();
+                    return Ok(());
+                }
+                app.database
+                    .assessments()
+                    .save_answer(&attempt.id, &question.id, answer)
+                    .map_err(io::Error::other)?;
+                app.assessment_answer.clear();
+                if app.assessment_question_selected + 1 < questions.len() {
+                    app.assessment_question_selected += 1;
+                    app.message = "Answer saved".into();
+                } else {
+                    app.message = "Last answer saved. Press S to submit.".into();
+                }
+            }
+            KeyCode::Char('s') => {
+                let result = app
+                    .database
+                    .assessments()
+                    .submit(&attempt.id)
+                    .map_err(io::Error::other)?;
+                app.message = if result.pending_manual_review {
+                    format!(
+                        "Submitted: {} / {} points; manual review required for subjective items.",
+                        result.score, result.max_score
+                    )
+                } else {
+                    format!("Submitted: {} / {} points.", result.score, result.max_score)
+                };
+                app.active_assessment = None;
+                app.assessment_answer.clear();
+                app.workspace_selected = 0;
+            }
+            KeyCode::Backspace => {
+                app.assessment_answer.pop();
+            }
+            KeyCode::Char(character)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                app.assessment_answer.push(character);
+            }
+            _ => {}
+        }
+        return Ok(());
+    }
+
+    let assessments = app
+        .database
+        .assessments()
+        .list_recent(500)
+        .map_err(io::Error::other)?;
+    match code {
+        KeyCode::Esc => {
+            if app.screen == Screen::ContinueLearning && app.active_lesson_id.is_some() {
+                app.screen = Screen::Academies;
+                app.active_lesson_id = None;
+            } else {
+                app.screen = Screen::Dashboard;
+            }
+        }
+        KeyCode::Up => app.workspace_selected = app.workspace_selected.saturating_sub(1),
+        KeyCode::Down => {
+            app.workspace_selected = app
+                .workspace_selected
+                .saturating_add(1)
+                .min(assessments.len().saturating_sub(1));
+        }
+        KeyCode::Enter => {
+            if let Some(assessment) = assessments.get(app.workspace_selected) {
+                let attempt = match app
+                    .database
+                    .assessments()
+                    .resume_submission(&assessment.id)
+                    .map_err(io::Error::other)?
+                {
+                    Some(attempt) => attempt,
+                    None => app
+                        .database
+                        .assessments()
+                        .start_submission(&assessment.id)
+                        .map_err(io::Error::other)?,
+                };
+                let questions = app
+                    .database
+                    .assessments()
+                    .questions(&assessment.id)
+                    .map_err(io::Error::other)?;
+                app.assessment_question_selected = questions
+                    .iter()
+                    .position(|question| !attempt.answers.contains_key(&question.id))
+                    .unwrap_or_else(|| questions.len().saturating_sub(1));
+                app.assessment_answer.clear();
+                app.active_assessment = Some(attempt);
+                app.message = "Attempt opened. Answers are saved locally.".into();
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn open_selected_search_result(app: &mut App) -> io::Result<()> {
+    let results = app
+        .database
+        .search()
+        .search(&app.search, 100)
+        .map_err(io::Error::other)?;
+    let Some(result) = results.get(app.workspace_selected).cloned() else {
+        return Ok(());
+    };
+    if let Some(lesson_id) = result.lesson_id.filter(|id| !id.is_empty()) {
+        app.catalog_state.location = crate::academies::CatalogLocation::Lesson {
+            lesson_id: lesson_id.clone(),
+        };
+        app.active_lesson_id = Some(lesson_id.clone());
+        app.search_return_screen = Screen::Search;
+        open_lesson(app, lesson_id);
+        return Ok(());
+    }
+    let location = match result.entity_type.as_str() {
+        "academy" => crate::academies::CatalogLocation::Academies,
+        "course" => match app.database.courses().get(&result.entity_id) {
+            Ok(Some(course)) => crate::academies::CatalogLocation::Courses {
+                academy_id: course.academy_id,
+            },
+            Ok(None) => {
+                app.message = "Search result no longer exists".into();
+                return Ok(());
+            }
+            Err(error) => {
+                app.message = format!("Could not open search result: {error}");
+                return Ok(());
+            }
+        },
+        "module" => match app.database.modules().get(&result.entity_id) {
+            Ok(Some(module)) => crate::academies::CatalogLocation::Modules {
+                course_id: module.course_id,
+            },
+            Ok(None) => {
+                app.message = "Search result no longer exists".into();
+                return Ok(());
+            }
+            Err(error) => {
+                app.message = format!("Could not open search result: {error}");
+                return Ok(());
+            }
+        },
+        "chapter" => match app.database.chapters().get(&result.entity_id) {
+            Ok(Some(chapter)) => crate::academies::CatalogLocation::Chapters {
+                module_id: chapter.module_id,
+            },
+            Ok(None) => {
+                app.message = "Search result no longer exists".into();
+                return Ok(());
+            }
+            Err(error) => {
+                app.message = format!("Could not open search result: {error}");
+                return Ok(());
+            }
+        },
+        _ => {
+            app.message = "This result cannot be opened directly".into();
+            return Ok(());
+        }
+    };
+    app.catalog_state.reset_to(location);
+    app.catalog_state
+        .select_id(&app.database, "", &result.entity_id)
+        .map_err(io::Error::other)?;
+    app.screen = Screen::Academies;
+    app.search.clear();
+    Ok(())
+}
+
+fn new_academic_id(prefix: &str) -> String {
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = NEXT_ACADEMIC_UI_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{timestamp}-{sequence}", std::process::id())
+}
+
 fn provider_click(app: &mut App, _column: u16, row: u16) {
     if app.provider_store.providers.is_empty() {
         return;
@@ -903,6 +1642,275 @@ fn provider_click(app: &mut App, _column: u16, row: u16) {
 }
 
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Result<bool> {
+    if let Some(note_id) = app.pending_note_delete.take() {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.message = match app.database.notes().delete(&note_id) {
+                    Ok(true) => "Note deleted".into(),
+                    Ok(false) => "Note was not found".into(),
+                    Err(error) => format!("Note delete failed: {error}"),
+                };
+                app.workspace_selected = 0;
+            }
+            _ => app.message = "Note deletion cancelled".into(),
+        }
+        return Ok(false);
+    }
+    if let Some(section_id) = app.pending_section_delete.take() {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                app.message = match app.database.lesson_sections().delete(&section_id) {
+                    Ok(true) => {
+                        app.reader_section_selected = app.reader_section_selected.saturating_sub(1);
+                        "Lesson section deleted".into()
+                    }
+                    Ok(false) => "Lesson section was not found".into(),
+                    Err(error) => format!("Section delete failed: {error}"),
+                };
+            }
+            _ => app.message = "Section deletion cancelled".into(),
+        }
+        return Ok(false);
+    }
+    if let Some(mut form) = app.note_form.take() {
+        match code {
+            KeyCode::Esc => app.message = "Note editing cancelled".into(),
+            KeyCode::Tab | KeyCode::BackTab => form.active_field = 1 - form.active_field,
+            KeyCode::Backspace => {
+                if form.active_field == 0 {
+                    form.title.pop();
+                } else {
+                    form.content.pop();
+                }
+                app.note_form = Some(form);
+            }
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                if form.active_field == 1 {
+                    form.content.push('\n');
+                }
+                app.note_form = Some(form);
+            }
+            KeyCode::Enter => {
+                if form.title.trim().is_empty() {
+                    app.message = "Note title is required".into();
+                    app.note_form = Some(form);
+                    return Ok(false);
+                }
+                let result = if let Some(id) = &form.id {
+                    let Some(mut note) = app.database.notes().get(id).map_err(io::Error::other)?
+                    else {
+                        app.message = "Note no longer exists".into();
+                        return Ok(false);
+                    };
+                    note.title = form.title.trim().to_string();
+                    note.content = form.content;
+                    app.database.notes().update(&note)
+                } else {
+                    app.database
+                        .notes()
+                        .create(&crate::database::repositories::Note::new(
+                            new_academic_id("note"),
+                            &form.lesson_id,
+                            form.title.trim(),
+                            form.content,
+                        ))
+                        .map(|()| true)
+                };
+                app.message = match result {
+                    Ok(true) => "Note saved".into(),
+                    Ok(false) => "Note could not be saved".into(),
+                    Err(error) => format!("Note save failed: {error}"),
+                };
+            }
+            KeyCode::Char(character)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if form.active_field == 0 {
+                    form.title.push(character);
+                } else {
+                    form.content.push(character);
+                }
+                app.note_form = Some(form);
+            }
+            _ => app.note_form = Some(form),
+        }
+        return Ok(false);
+    }
+    if let Some(mut form) = app.section_form.take() {
+        match code {
+            KeyCode::Esc => app.message = "Section editing cancelled".into(),
+            KeyCode::Tab => {
+                form.active_field = (form.active_field + 1) % 3;
+                app.section_form = Some(form);
+            }
+            KeyCode::BackTab => {
+                form.active_field = form.active_field.checked_sub(1).unwrap_or(2);
+                app.section_form = Some(form);
+            }
+            KeyCode::Backspace => {
+                match form.active_field {
+                    0 => {
+                        form.title.pop();
+                    }
+                    1 => form.type_index = form.type_index.checked_sub(1).unwrap_or(9),
+                    _ => {
+                        form.content.pop();
+                    }
+                }
+                app.section_form = Some(form);
+            }
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                if form.active_field == 2 {
+                    form.content.push('\n');
+                }
+                app.section_form = Some(form);
+            }
+            KeyCode::Enter => {
+                if form.title.trim().is_empty() {
+                    app.message = "Section title is required".into();
+                    app.section_form = Some(form);
+                    return Ok(false);
+                }
+                let position = match form.id.as_deref() {
+                    Some(id) => match app.database.lesson_sections().get(id) {
+                        Ok(Some(section)) => section.position,
+                        Ok(None) => {
+                            app.message = "Lesson section no longer exists".into();
+                            return Ok(false);
+                        }
+                        Err(error) => {
+                            app.message = format!("Could not load section: {error}");
+                            return Ok(false);
+                        }
+                    },
+                    None => match app
+                        .database
+                        .lesson_sections()
+                        .list_for_lesson(&form.lesson_id)
+                    {
+                        Ok(sections) => sections.len() as i64,
+                        Err(error) => {
+                            app.message = format!("Could not load lesson sections: {error}");
+                            return Ok(false);
+                        }
+                    },
+                };
+                let section = section_from_form(&form, position);
+                let result = if form.id.is_some() {
+                    app.database.lesson_sections().update(&section)
+                } else {
+                    app.database
+                        .lesson_sections()
+                        .create(&section)
+                        .map(|()| true)
+                };
+                match result {
+                    Ok(true) => {
+                        app.message = "Lesson section saved".into();
+                        if let Err(error) = app.database.transaction(|repositories| {
+                            repositories
+                                .progress()
+                                .save_checkpoint(&form.lesson_id, 0, 0)?;
+                            Ok(())
+                        }) {
+                            app.message = format!("Section saved; progress update failed: {error}");
+                        }
+                    }
+                    Ok(false) => {
+                        app.message = "Lesson section could not be saved".into();
+                        app.section_form = Some(form);
+                    }
+                    Err(error) => {
+                        app.message = format!("Section save failed: {error}");
+                        app.section_form = Some(form);
+                    }
+                }
+            }
+            KeyCode::Char(character)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match form.active_field {
+                    0 => form.title.push(character),
+                    1 if character == 't' => form.type_index = (form.type_index + 1) % 10,
+                    2 => form.content.push(character),
+                    _ => {}
+                }
+                app.section_form = Some(form);
+            }
+            _ => app.section_form = Some(form),
+        }
+        return Ok(false);
+    }
+    if let Some(mut form) = app.assessment_form.take() {
+        match code {
+            KeyCode::Esc => app.message = "Assessment creation cancelled".into(),
+            KeyCode::Tab => {
+                form.active_field = (form.active_field + 1) % 5;
+                app.assessment_form = Some(form);
+            }
+            KeyCode::BackTab => {
+                if form.active_field == 0 {
+                    form.question_type = (form.question_type + 1) % 7;
+                }
+                form.active_field = form.active_field.checked_sub(1).unwrap_or(4);
+                app.assessment_form = Some(form);
+            }
+            KeyCode::Backspace => {
+                match form.active_field {
+                    0 => {
+                        form.title.pop();
+                    }
+                    1 => {
+                        form.prompt.pop();
+                    }
+                    2 => {
+                        form.options.pop();
+                    }
+                    3 => {
+                        form.correct_answer.pop();
+                    }
+                    _ => {
+                        form.explanation.pop();
+                    }
+                }
+                app.assessment_form = Some(form);
+            }
+            KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => {
+                match form.active_field {
+                    1 => form.prompt.push('\n'),
+                    2 => form.options.push('\n'),
+                    4 => form.explanation.push('\n'),
+                    _ => {}
+                }
+                app.assessment_form = Some(form);
+            }
+            KeyCode::Enter => match save_assessment_form(app, &form) {
+                Ok(()) => app.message = "Assessment saved".into(),
+                Err(error) => {
+                    app.message = format!("Assessment save failed: {error}");
+                    app.assessment_form = Some(form);
+                }
+            },
+            KeyCode::Char('t') if form.active_field == 0 => {
+                form.question_type = (form.question_type + 1) % 7;
+                app.assessment_form = Some(form);
+            }
+            KeyCode::Char(character)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match form.active_field {
+                    0 => form.title.push(character),
+                    1 => form.prompt.push(character),
+                    2 => form.options.push(character),
+                    3 => form.correct_answer.push(character),
+                    _ => form.explanation.push(character),
+                }
+                app.assessment_form = Some(form);
+            }
+            _ => app.assessment_form = Some(form),
+        }
+        return Ok(false);
+    }
     if app.catalog_state.pending_delete.is_some() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -962,7 +1970,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         }
         return Ok(false);
     }
-    if modifiers.contains(KeyModifiers::CONTROL) {
+    if modifiers.contains(KeyModifiers::CONTROL) && !app.provider_form_open {
         if app.screen == Screen::Tutor && matches!(code, KeyCode::Up | KeyCode::Down) {
             if code == KeyCode::Up {
                 app.conversation_selected = app.conversation_selected.saturating_sub(1);
@@ -990,13 +1998,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     app.conversation_search_active = true;
                     app.conversation_search.clear();
                 } else {
-                    app.screen = Screen::Academies;
+                    app.search_return_screen = app.screen;
+                    app.screen = Screen::Search;
                     app.search_open = true;
                     app.search.clear();
-                    app.catalog_state.selected = 0;
+                    app.workspace_selected = 0;
                 }
             }
-            KeyCode::Char('l') => app.screen = Screen::ContinueLearning,
+            KeyCode::Char('l') => open_resume_lesson(app),
             KeyCode::Char('t') => app.screen = Screen::Tutor,
             _ => {}
         }
@@ -1383,17 +2392,41 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             return Ok(false);
         }
         match code {
-            KeyCode::Down => {
-                app.settings_selected = app.settings_selected.saturating_add(1).min(10)
-            }
+            KeyCode::Down => app.settings_selected = app.settings_selected.saturating_add(1).min(4),
             KeyCode::Up => app.settings_selected = app.settings_selected.saturating_sub(1),
+            KeyCode::Enter if app.settings_selected == 2 => {
+                app.screen = Screen::Providers;
+                app.provider_status = "AI provider and model settings".into();
+            }
+            KeyCode::Enter if app.settings_selected == 4 => app.screen = Screen::Help,
+            KeyCode::Char('a') if app.settings_selected == 1 => {
+                app.settings.theme = if app.settings.theme == "Fanger Dark" {
+                    "Fanger Light".into()
+                } else {
+                    "Fanger Dark".into()
+                };
+                app.message = "Theme changed; press S to save".into();
+            }
             KeyCode::Char('t') => {
-                if !toggle_setting(&mut app.settings, app.settings_selected) {
-                    app.message = "This setting is informational or configured elsewhere".into();
+                if app.settings_selected == 4 {
+                    app.screen = Screen::Help;
+                } else if !toggle_setting(&mut app.settings, app.settings_selected) {
+                    app.message = if app.settings_selected == 2 {
+                        "Press Enter to open AI & Models".into()
+                    } else {
+                        "This setting is managed elsewhere".into()
+                    };
+                } else {
+                    app.message = "Setting changed; press S to save".into();
                 }
             }
-            KeyCode::Char('b') if app.settings_selected == 3 => {
+            KeyCode::Char('m') if app.settings_selected == 1 => {
+                app.settings.mouse_enabled = !app.settings.mouse_enabled;
+                app.message = "Mouse support changed; restart to apply".into();
+            }
+            KeyCode::Char('b') if app.settings_selected == 1 => {
                 app.settings.bracketed_paste = !app.settings.bracketed_paste;
+                app.message = "Bracketed paste changed; restart to apply".into();
             }
             KeyCode::Char('n') if app.settings_selected == 0 => {
                 app.settings_name_backup = app.settings.user_name.clone();
@@ -1622,22 +2655,196 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
     if app.search_open {
         match code {
             KeyCode::Esc => {
+                if app.screen == Screen::Search {
+                    app.screen = app.search_return_screen;
+                    app.search.clear();
+                }
                 app.search_open = false;
-                app.search.clear();
             }
             KeyCode::Backspace => {
                 app.search.pop();
-                app.catalog_state.selected = 0;
+                app.workspace_selected = 0;
             }
             KeyCode::Char(c) => {
                 app.search.push(c);
-                app.catalog_state.selected = 0;
+                app.workspace_selected = 0;
             }
             KeyCode::Enter => {
                 app.search_open = false;
+                app.workspace_selected = 0;
+                if app.screen != Screen::Search {
+                    app.screen = Screen::Search;
+                }
             }
-            KeyCode::Down => move_catalog_selection(app, 1),
-            KeyCode::Up => move_catalog_selection(app, -1),
+            KeyCode::Down => app.workspace_selected = app.workspace_selected.saturating_add(1),
+            KeyCode::Up => app.workspace_selected = app.workspace_selected.saturating_sub(1),
+            _ => {}
+        }
+        return Ok(false);
+    }
+    if app.screen == Screen::ContinueLearning {
+        match code {
+            KeyCode::Esc => app.screen = Screen::Academies,
+            KeyCode::Up => move_reader_section(app, -1),
+            KeyCode::Down => move_reader_section(app, 1),
+            KeyCode::PageUp => app.reader_scroll = app.reader_scroll.saturating_sub(8),
+            KeyCode::PageDown => app.reader_scroll = app.reader_scroll.saturating_add(8),
+            KeyCode::Char('m') => {
+                if let Some(lesson_id) = &app.active_lesson_id {
+                    app.message = match app.database.transaction(|repositories| {
+                        repositories.progress().mark_completed(lesson_id)?;
+                        Ok(())
+                    }) {
+                        Ok(()) => "Lesson marked complete".into(),
+                        Err(error) => format!("Completion save failed: {error}"),
+                    };
+                }
+            }
+            KeyCode::Char('b') => toggle_lesson_bookmark(app),
+
+            KeyCode::Char('a') => create_section_form(app),
+            KeyCode::Char('u') => edit_selected_section(app),
+            KeyCode::Char('x') => request_section_delete(app),
+            KeyCode::Char('r') => add_lesson_review(app),
+            KeyCode::Char('q') => create_assessment_form(app),
+            KeyCode::Left => move_lesson(app, -1),
+            KeyCode::Right => move_lesson(app, 1),
+            _ => {}
+        }
+        return Ok(false);
+    }
+    if app.screen == Screen::Notes {
+        match code {
+            KeyCode::Esc => app.screen = Screen::Dashboard,
+            KeyCode::Up => app.workspace_selected = app.workspace_selected.saturating_sub(1),
+            KeyCode::Down => {
+                let count = app
+                    .database
+                    .notes()
+                    .list_recent(500)
+                    .map_err(io::Error::other)?
+                    .len();
+                app.workspace_selected = app
+                    .workspace_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(note) = app
+                    .database
+                    .notes()
+                    .list_recent(500)
+                    .map_err(io::Error::other)?
+                    .get(app.workspace_selected)
+                {
+                    open_lesson(app, note.lesson_id.clone());
+                }
+            }
+            KeyCode::Char('u') => {
+                if let Some(note) = app
+                    .database
+                    .notes()
+                    .list_recent(500)
+                    .map_err(io::Error::other)?
+                    .get(app.workspace_selected)
+                    .cloned()
+                {
+                    app.note_form = Some(NoteForm {
+                        id: Some(note.id),
+                        lesson_id: note.lesson_id,
+                        title: note.title,
+                        content: note.content,
+                        active_field: 0,
+                    });
+                }
+            }
+            KeyCode::Char('x') => {
+                app.pending_note_delete = app
+                    .database
+                    .notes()
+                    .list_recent(500)
+                    .map_err(io::Error::other)?
+                    .get(app.workspace_selected)
+                    .map(|note| note.id.clone());
+                if app.pending_note_delete.is_some() {
+                    app.message = "Delete selected note? Y confirm · any other key cancels".into();
+                }
+            }
+            KeyCode::Char('n') => create_note_form(app),
+            _ => {}
+        }
+        return Ok(false);
+    }
+    if app.screen == Screen::Reviews {
+        match code {
+            KeyCode::Esc => app.screen = Screen::Dashboard,
+            KeyCode::Up => app.workspace_selected = app.workspace_selected.saturating_sub(1),
+            KeyCode::Down => {
+                let count = app
+                    .database
+                    .reviews()
+                    .due(500)
+                    .map_err(io::Error::other)?
+                    .len();
+                app.workspace_selected = app
+                    .workspace_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                if let Some(review) = app
+                    .database
+                    .reviews()
+                    .due(500)
+                    .map_err(io::Error::other)?
+                    .get(app.workspace_selected)
+                {
+                    open_lesson(app, review.lesson_id.clone());
+                }
+            }
+            KeyCode::Char('1') => record_review_quality(app, 0),
+            KeyCode::Char('2') => record_review_quality(app, 3),
+            KeyCode::Char('3') => record_review_quality(app, 4),
+            KeyCode::Char('4') => record_review_quality(app, 5),
+            _ => {}
+        }
+        return Ok(false);
+    }
+    if app.screen == Screen::Examinations {
+        handle_assessment_key(app, code, modifiers)?;
+        return Ok(false);
+    }
+    if app.screen == Screen::Search {
+        match code {
+            KeyCode::Esc => {
+                app.screen = app.search_return_screen;
+                app.search.clear();
+            }
+            KeyCode::Up => app.workspace_selected = app.workspace_selected.saturating_sub(1),
+            KeyCode::Down => {
+                let count = app
+                    .database
+                    .search()
+                    .search(&app.search, 100)
+                    .map_err(io::Error::other)?
+                    .len();
+                app.workspace_selected = app
+                    .workspace_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let results = app
+                    .database
+                    .search()
+                    .search(&app.search, 100)
+                    .map_err(io::Error::other)?;
+                if results.is_empty() {
+                    app.message = "Type a search query before selecting a result".into();
+                } else {
+                    open_selected_search_result(app)?;
+                }
+            }
             _ => {}
         }
         return Ok(false);
@@ -1647,7 +2854,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Down => move_catalog_selection(app, 1),
             KeyCode::Up => move_catalog_selection(app, -1),
             KeyCode::Enter => match app.catalog_state.open_selected(&app.database, &app.search) {
-                Ok(true) => app.message = "Catalog level opened".into(),
+                Ok(true) => {
+                    if let crate::academies::CatalogLocation::Lesson { lesson_id } =
+                        &app.catalog_state.location
+                    {
+                        open_lesson(app, lesson_id.clone());
+                    } else {
+                        app.message = "Catalog level opened".into();
+                    }
+                }
                 Ok(false) => {}
                 Err(error) => app.message = format!("Catalog load failed: {error}"),
             },
@@ -1690,8 +2905,23 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         KeyCode::Char('?') => app.screen = Screen::Help,
         KeyCode::Char('h') => app.screen = Screen::Help,
         KeyCode::Char('d') => app.screen = Screen::Dashboard,
-        KeyCode::Char('c') => app.screen = Screen::ContinueLearning,
+        KeyCode::Char('c') => open_resume_lesson(app),
         KeyCode::Char('a') => app.screen = Screen::Academies,
+        KeyCode::Char('n') => {
+            app.screen = Screen::Notes;
+            app.workspace_selected = 0;
+        }
+        KeyCode::Char('r') => {
+            app.screen = Screen::Reviews;
+            app.workspace_selected = 0;
+        }
+        KeyCode::Char('f') => {
+            app.search_return_screen = app.screen;
+            app.screen = Screen::Search;
+            app.search_open = true;
+            app.search.clear();
+            app.workspace_selected = 0;
+        }
         KeyCode::Char('t') => app.screen = Screen::Tutor,
         KeyCode::Char('l') => app.screen = Screen::Labs,
         KeyCode::Char('e') => app.screen = Screen::Examinations,
@@ -1776,8 +3006,31 @@ fn render(frame: &mut Frame, app: &mut App) {
         render_palette(frame, app);
     } else if app.help_open {
         render_help(frame);
+    } else if app.search_open && app.screen != Screen::Search {
+        app.search_open = false;
+        app.workspace_selected = 0;
     } else if app.provider_form_open {
         render_provider_form(frame, app);
+    } else if let Some(form) = &app.note_form {
+        app.academic_dialog_rect = render_note_editor(frame, form);
+    } else if let Some(form) = &app.section_form {
+        app.academic_dialog_rect = render_section_editor(frame, form);
+    } else if let Some(form) = &app.assessment_form {
+        app.academic_dialog_rect = render_assessment_editor(frame, form);
+    } else if app.pending_note_delete.is_some() {
+        render_confirm_dialog(
+            frame,
+            "Delete Note",
+            &app.message,
+            "Y Confirm · any other key cancel",
+        );
+    } else if app.pending_section_delete.is_some() {
+        render_confirm_dialog(
+            frame,
+            "Delete Lesson Section",
+            &app.message,
+            "Y Confirm · any other key cancel",
+        );
     } else if let Some(form) = &app.catalog_state.form {
         app.catalog_form_rect = render_catalog_form(frame, form);
     } else if let Some(pending) = &app.catalog_state.pending_delete {
@@ -1804,7 +3057,185 @@ fn render(frame: &mut Frame, app: &mut App) {
             "Delete this conversation permanently?",
             "Y Delete · N Cancel",
         );
+    } else if app.screen == Screen::Search && app.search_open {
+        render_search_dialog(frame, app);
     }
+}
+
+fn render_note_editor(frame: &mut Frame, form: &NoteForm) -> Rect {
+    let area = frame.area();
+    let rect = centered_rect(area, 76, 11);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(if form.id.is_some() {
+            " Edit Note "
+        } else {
+            " New Note "
+        })
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::VIOLET));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let title_style = if form.active_field == 0 {
+        theme::accent()
+    } else {
+        theme::muted()
+    };
+    let content_style = if form.active_field == 1 {
+        theme::accent()
+    } else {
+        theme::muted()
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("Title: ", title_style),
+                Span::raw(&form.title),
+            ]),
+            Line::from(vec![
+                Span::styled("Content: ", content_style),
+                Span::raw(&form.content),
+            ]),
+            Line::from(""),
+            Line::from("Tab field · Shift+Enter newline · Enter save · Esc cancel"),
+        ])
+        .wrap(Wrap { trim: true }),
+        inner,
+    );
+    rect
+}
+
+fn render_section_editor(frame: &mut Frame, form: &SectionForm) -> Rect {
+    use crate::database::repositories::LessonSectionType::*;
+    let area = frame.area();
+    let rect = centered_rect(area, 80, 11);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(if form.id.is_some() {
+            " Edit Lesson Section "
+        } else {
+            " Add Lesson Section "
+        })
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::VIOLET));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let section_type = match form.type_index % 10 {
+        0 => Text,
+        1 => Code,
+        2 => TerminalLab,
+        3 => Math,
+        4 => Formula,
+        5 => Table,
+        6 => Resource,
+        7 => Exercise,
+        8 => Quiz,
+        _ => Summary,
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("Title: {}", form.title)),
+            Line::from(format!("Type: {} (press T to cycle)", section_type.label())),
+            Line::from(format!("Content: {}", form.content)),
+            Line::from(""),
+            Line::from("Tab field · Shift+Enter newline · Enter save · Esc cancel"),
+        ])
+        .wrap(Wrap { trim: true }),
+        inner,
+    );
+    rect
+}
+
+fn render_assessment_editor(frame: &mut Frame, form: &AssessmentForm) -> Rect {
+    let area = frame.area();
+    let rect = centered_rect(area, 86, 13);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(" Create Lesson Quiz ")
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::VIOLET));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    let labels = [
+        "Title",
+        "Prompt",
+        "Options (one per line)",
+        "Answer",
+        "Explanation",
+    ];
+    let values = [
+        form.title.as_str(),
+        form.prompt.as_str(),
+        form.options.as_str(),
+        form.correct_answer.as_str(),
+        form.explanation.as_str(),
+    ];
+    let mut lines = labels
+        .iter()
+        .zip(values)
+        .enumerate()
+        .map(|(index, (label, value))| {
+            let style = if index == form.active_field {
+                theme::accent()
+            } else {
+                theme::muted()
+            };
+            Line::from(vec![
+                Span::styled(format!("{label}: "), style),
+                Span::raw(value),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let question_type = [
+        "Single choice",
+        "Multiple choice",
+        "True/false",
+        "Short answer (manual review)",
+        "Code (manual review)",
+        "Fill in the blank",
+        "Mathematical (manual review)",
+    ][form.question_type % 7];
+    lines.push(Line::from(format!("Type: {question_type} (T to cycle)")));
+    lines.push(Line::from(
+        "Tab field · Shift+Enter newline · Enter save · Esc cancel",
+    ));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    rect
+}
+
+fn render_search_dialog(frame: &mut Frame, app: &App) {
+    let area = frame.area();
+    let rect = centered_rect(area, 78, 5);
+    frame.render_widget(Clear, rect);
+    let block = Block::default()
+        .title(" Search local academic content ")
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(Style::default().fg(theme::VIOLET));
+    let inner = block.inner(rect);
+    frame.render_widget(block, rect);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(format!("> {}_", app.search)),
+            Line::from("Enter search · Esc cancel · Supports academies, courses, lessons, sections, notes, quizzes, reviews"),
+        ])
+        .wrap(Wrap { trim: true }),
+        inner,
+    );
+}
+
+fn centered_rect(area: Rect, width: u16, height: u16) -> Rect {
+    let width = width.min(area.width);
+    let height = height.min(area.height);
+    Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    )
 }
 
 fn render_catalog_form(frame: &mut Frame, form: &crate::academies::CatalogForm) -> Rect {
@@ -2004,42 +3435,32 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         area.width.saturating_sub(2),
         area.height.saturating_sub(2),
     );
-    let sections = [
-        (
-            "LEARNING",
-            &[
-                Screen::Dashboard,
-                Screen::ContinueLearning,
-                Screen::Academies,
-            ][..],
-        ),
-        ("PRACTICE", &[Screen::Labs, Screen::Examinations][..]),
-        ("AI & ANALYTICS", &[Screen::Tutor, Screen::Statistics][..]),
-        (
-            "SYSTEM",
-            &[Screen::Settings, Screen::Providers, Screen::Help][..],
-        ),
+    let screens = [
+        Screen::Dashboard,
+        Screen::Academies,
+        Screen::ContinueLearning,
+        Screen::Tutor,
+        Screen::Search,
+        Screen::Statistics,
+        Screen::Settings,
+        Screen::Help,
     ];
-    let mut lines = vec![Line::from(Span::styled(" NAVIGATION", theme::muted()))];
-    for (name, screens) in sections {
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(format!(" {name}"), theme::muted())));
-        for screen in screens {
-            let active = *screen == app.screen;
-            let prefix = if active { "› " } else { "  " };
-            let style = if active {
-                Style::default()
-                    .fg(theme::CYAN)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme::TEXT)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(prefix, style),
-                Span::styled(format!("{:<17}", screen.title()), style),
-                Span::styled(screen.shortcut().to_string(), theme::muted()),
-            ]));
-        }
+    let mut lines = vec![Line::from(Span::styled(" MAIN MENU", theme::muted()))];
+    for screen in screens {
+        let active = screen == app.screen;
+        let prefix = if active { "› " } else { "  " };
+        let style = if active {
+            Style::default()
+                .fg(theme::CYAN)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme::TEXT)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(prefix, style),
+            Span::styled(format!("{:<16}", screen.title()), style),
+            Span::styled(screen.shortcut().to_string(), theme::muted()),
+        ]));
     }
     frame.render_widget(Paragraph::new(lines), inner);
 }
@@ -2050,7 +3471,16 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
         .style(Style::default().bg(theme::BG));
     frame.render_widget(block, area);
     match app.screen {
-        Screen::Dashboard => screens::dashboard::render(frame, area),
+        Screen::Dashboard => screens::dashboard::render(frame, area, &app.database),
+        Screen::ContinueLearning => screens::academic::render_reader(
+            frame,
+            area,
+            &app.database,
+            app.active_lesson_id.as_deref(),
+            app.reader_section_selected,
+            app.reader_scroll,
+            &app.message,
+        ),
         Screen::Academies => {
             match screens::academies::render(
                 frame,
@@ -2067,6 +3497,82 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
                     app.catalog_list_rect = Rect::new(0, 0, 0, 0);
                     app.catalog_list_offset = 0;
                     render_catalog_error(frame, area, &error.to_string());
+                }
+            }
+        }
+        Screen::Notes => {
+            let notes = app.database.notes().list_recent(500);
+            match notes {
+                Ok(notes) => screens::academic::render_notes(
+                    frame,
+                    area,
+                    &notes,
+                    app.workspace_selected,
+                    &app.message,
+                ),
+                Err(error) => {
+                    render_catalog_error(frame, area, &format!("Notes load failed: {error}"))
+                }
+            }
+        }
+        Screen::Reviews => {
+            let reviews = app.database.reviews().due(500);
+            match reviews {
+                Ok(reviews) => screens::academic::render_reviews(
+                    frame,
+                    area,
+                    &reviews,
+                    app.workspace_selected,
+                    &app.message,
+                ),
+                Err(error) => {
+                    render_catalog_error(frame, area, &format!("Review load failed: {error}"))
+                }
+            }
+        }
+        Screen::Search => {
+            let results = app.database.search().search(&app.search, 100);
+            match results {
+                Ok(results) => screens::academic::render_search(
+                    frame,
+                    area,
+                    &app.search,
+                    &results,
+                    app.workspace_selected,
+                    &app.message,
+                ),
+                Err(error) => render_catalog_error(frame, area, &format!("Search failed: {error}")),
+            }
+        }
+        Screen::Examinations => {
+            let assessments = app.database.assessments().list_recent(100);
+            match assessments {
+                Ok(assessments) => {
+                    let attempt = app.active_assessment.as_ref();
+                    let question = attempt.and_then(|attempt| {
+                        app.database
+                            .assessments()
+                            .questions(&attempt.assessment_id)
+                            .ok()
+                            .and_then(|questions| {
+                                questions.get(app.assessment_question_selected).cloned()
+                            })
+                    });
+                    screens::academic::render_assessments(
+                        frame,
+                        area,
+                        screens::academic::AssessmentView {
+                            assessments: &assessments,
+                            selected: app.workspace_selected,
+                            attempt,
+                            question: question.as_ref(),
+                            answer_text: &app.assessment_answer,
+                            message: &app.message,
+                        },
+                    );
+                }
+                Err(error) => {
+                    render_catalog_error(frame, area, &format!("Assessment load failed: {error}"))
                 }
             }
         }
@@ -2108,7 +3614,13 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
             );
         }
         Screen::Settings => {
-            screens::settings::render(frame, area, &app.settings, app.settings_selected)
+            screens::settings::render(
+                frame,
+                area,
+                &app.settings,
+                &app.provider_store,
+                app.settings_selected,
+            )
         }
         Screen::Help => screens::help_center::render(
             frame,
@@ -2147,6 +3659,29 @@ fn render_context(frame: &mut Frame, area: Rect, app: &App) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let body = match app.screen {
+        Screen::ContinueLearning => {
+            if let Some(lesson_id) = app.active_lesson_id.as_deref() {
+                match app.database.lessons().get(lesson_id) {
+                    Ok(Some(lesson)) => vec![
+                        Line::from(Span::styled("CURRENT LESSON", theme::muted())),
+                        Line::from(lesson.title),
+                        Line::from(""),
+                        Line::from(Span::styled("SOURCE", theme::muted())),
+                        Line::from("Stored academic content"),
+                        Line::from(format!("Section {}", app.reader_section_selected + 1)),
+                    ],
+                    _ => vec![
+                        Line::from(Span::styled("CURRENT LESSON", theme::muted())),
+                        Line::from("Lesson unavailable"),
+                    ],
+                }
+            } else {
+                vec![
+                    Line::from(Span::styled("CURRENT LESSON", theme::muted())),
+                    Line::from("No lesson open"),
+                ]
+            }
+        }
         Screen::Dashboard => vec![
             Line::from(Span::styled("ACADEMIC CATALOG", theme::muted())),
             Line::from(""),
@@ -2175,12 +3710,8 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
     frame.render_widget(block, area);
     let body = match screen {
         Screen::ContinueLearning => vec![
-            Line::from(Span::styled(
-                "Learning progress is not displayed on this screen yet.",
-                theme::title(),
-            )),
-            Line::from(""),
-            Line::from("Open Academies to browse stored catalog lessons."),
+            Line::from(Span::styled("Lesson reader unavailable.", theme::title())),
+            Line::from("The requested lesson could not be loaded."),
         ],
         Screen::Tutor => vec![
             Line::from(Span::styled("AI TUTOR", theme::title())),
@@ -2197,7 +3728,7 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
         Screen::Examinations => vec![
             Line::from(Span::styled("EXAMINATION CENTER", theme::title())),
             Line::from(""),
-            Line::from("Examination browsing is not implemented yet."),
+            Line::from("Assessment data is unavailable."),
         ],
         Screen::Statistics => vec![
             Line::from(Span::styled("LEARNING STATISTICS", theme::title())),

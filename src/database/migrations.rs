@@ -1,9 +1,9 @@
 use super::DatabaseError;
 use rusqlite::Connection;
 
-pub(super) const CURRENT_VERSION: u32 = 1;
+pub(super) const CURRENT_VERSION: u32 = 2;
 
-const INITIAL_SCHEMA: &str = r#"
+pub(super) const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE academies (
     id          TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
     code        TEXT NOT NULL UNIQUE CHECK (length(trim(code)) > 0),
@@ -106,6 +106,291 @@ CREATE INDEX idx_assessments_lesson_created ON assessment_attempts(lesson_id, cr
 CREATE INDEX idx_review_items_due ON review_items(due_at);
 "#;
 
+const ACADEMIC_CORE_SCHEMA: &str = r#"
+ALTER TABLE lessons ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE lessons ADD COLUMN prerequisites_json TEXT NOT NULL DEFAULT '[]'
+    CHECK (json_valid(prerequisites_json));
+ALTER TABLE lessons ADD COLUMN difficulty TEXT NOT NULL DEFAULT 'beginner'
+    CHECK (difficulty IN ('beginner', 'intermediate', 'advanced'));
+
+ALTER TABLE learning_progress ADD COLUMN last_section_position INTEGER NOT NULL DEFAULT 0
+    CHECK (last_section_position >= 0);
+
+CREATE TABLE lesson_sections (
+    id          TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    lesson_id   TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    section_type TEXT NOT NULL CHECK (section_type IN
+        ('text', 'code', 'terminal_lab', 'math', 'formula', 'table', 'resource',
+         'exercise', 'quiz', 'summary')),
+    content     TEXT NOT NULL DEFAULT '',
+    position    INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE lesson_bookmarks (
+    id          TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    lesson_id   TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    section_id  TEXT REFERENCES lesson_sections(id) ON DELETE CASCADE,
+    title       TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (lesson_id, section_id)
+);
+
+CREATE TABLE assessments (
+    id          TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    title       TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    instructions TEXT NOT NULL DEFAULT '',
+    lesson_id   TEXT REFERENCES lessons(id) ON DELETE CASCADE,
+    module_id   TEXT REFERENCES modules(id) ON DELETE CASCADE,
+    course_id   TEXT REFERENCES courses(id) ON DELETE CASCADE,
+    difficulty  TEXT NOT NULL DEFAULT 'beginner'
+                CHECK (difficulty IN ('beginner', 'intermediate', 'advanced')),
+    passing_score REAL NOT NULL DEFAULT 0.7
+                CHECK (passing_score >= 0 AND passing_score <= 1),
+    time_limit_minutes INTEGER CHECK (time_limit_minutes IS NULL OR time_limit_minutes > 0),
+    assessment_mode TEXT NOT NULL DEFAULT 'practice'
+                CHECK (assessment_mode IN ('practice', 'final')),
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    CHECK ((lesson_id IS NOT NULL) + (module_id IS NOT NULL) + (course_id IS NOT NULL) = 1)
+);
+
+CREATE TABLE assessment_questions (
+    id                  TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    assessment_id       TEXT NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+    question_type       TEXT NOT NULL CHECK (question_type IN
+                        ('single_choice', 'multiple_choice', 'true_false',
+                         'short_answer', 'code', 'fill_blank', 'mathematical')),
+    prompt              TEXT NOT NULL CHECK (length(trim(prompt)) > 0),
+    options_json        TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(options_json)),
+    correct_answer_json TEXT NOT NULL DEFAULT 'null' CHECK (json_valid(correct_answer_json)),
+    explanation         TEXT NOT NULL DEFAULT '',
+    points              REAL NOT NULL DEFAULT 1 CHECK (points > 0),
+    requires_manual_review INTEGER NOT NULL DEFAULT 0
+                        CHECK (requires_manual_review IN (0, 1)),
+    position            INTEGER NOT NULL DEFAULT 0 CHECK (position >= 0)
+);
+
+CREATE TABLE assessment_submissions (
+    id            TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    assessment_id TEXT NOT NULL REFERENCES assessments(id) ON DELETE CASCADE,
+    status        TEXT NOT NULL DEFAULT 'in_progress'
+                  CHECK (status IN ('in_progress', 'pending_manual', 'completed')),
+    answers_json  TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(answers_json)),
+    score         REAL CHECK (score IS NULL OR score >= 0),
+    max_score     REAL CHECK (max_score IS NULL OR max_score > 0),
+    started_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    submitted_at  TEXT,
+    reviewed_at   TEXT,
+    CHECK (score IS NULL OR max_score IS NULL OR score <= max_score)
+);
+
+ALTER TABLE review_items ADD COLUMN concept TEXT NOT NULL DEFAULT '';
+ALTER TABLE review_items ADD COLUMN source_type TEXT NOT NULL DEFAULT 'lesson'
+    CHECK (source_type IN ('lesson', 'note', 'question'));
+ALTER TABLE review_items ADD COLUMN source_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE review_items ADD COLUMN last_quality INTEGER
+    CHECK (last_quality IS NULL OR last_quality BETWEEN 0 AND 5);
+
+CREATE TABLE review_history (
+    id             TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    review_item_id TEXT NOT NULL REFERENCES review_items(id) ON DELETE CASCADE,
+    quality        INTEGER NOT NULL CHECK (quality BETWEEN 0 AND 5),
+    interval_days  INTEGER NOT NULL CHECK (interval_days >= 0),
+    reviewed_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    due_at         TEXT NOT NULL
+);
+
+CREATE TABLE learning_activity (
+    id         TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    lesson_id  TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL CHECK (event_type IN
+               ('opened', 'section_read', 'completed', 'reopened')),
+    section_position INTEGER CHECK (section_position IS NULL OR section_position >= 0),
+    occurred_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX idx_sections_lesson_position ON lesson_sections(lesson_id, position, id);
+CREATE INDEX idx_bookmarks_lesson_created ON lesson_bookmarks(lesson_id, created_at);
+CREATE UNIQUE INDEX idx_bookmarks_unique_location
+    ON lesson_bookmarks(lesson_id, COALESCE(section_id, ''));
+CREATE INDEX idx_assessments_lesson ON assessments(lesson_id);
+CREATE INDEX idx_assessments_module ON assessments(module_id);
+CREATE INDEX idx_assessments_course ON assessments(course_id);
+CREATE INDEX idx_questions_assessment_position ON assessment_questions(assessment_id, position, id);
+CREATE INDEX idx_submissions_assessment_started ON assessment_submissions(assessment_id, started_at DESC);
+CREATE INDEX idx_review_history_item_time ON review_history(review_item_id, reviewed_at DESC);
+CREATE INDEX idx_learning_activity_lesson_time ON learning_activity(lesson_id, occurred_at DESC);
+CREATE INDEX idx_learning_activity_recent ON learning_activity(occurred_at DESC);
+
+CREATE VIRTUAL TABLE catalog_fts USING fts5(
+    entity_type UNINDEXED,
+    entity_id UNINDEXED,
+    lesson_id UNINDEXED,
+    title,
+    content,
+    tokenize = 'unicode61'
+);
+
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'academy', id, '', title, description FROM academies;
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'course', id, '', title, description FROM courses;
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'module', id, '', title, description FROM modules;
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'chapter', id, '', title, description FROM chapters;
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'lesson', id, id, title, description || ' ' || content FROM lessons;
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'bookmark', id, lesson_id, title, '' FROM lesson_bookmarks WHERE title != '';
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'review', id, lesson_id, concept, source_type || ' ' || source_id
+FROM review_items WHERE concept != '';
+INSERT INTO catalog_fts(entity_type, entity_id, lesson_id, title, content)
+SELECT 'assessment', a.id, COALESCE(a.lesson_id, ''), a.title, a.instructions
+FROM assessments a;
+
+CREATE TRIGGER academies_fts_insert AFTER INSERT ON academies BEGIN
+    INSERT INTO catalog_fts VALUES ('academy', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER academies_fts_update AFTER UPDATE ON academies BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'academy' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES ('academy', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER academies_fts_delete AFTER DELETE ON academies BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'academy' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER courses_fts_insert AFTER INSERT ON courses BEGIN
+    INSERT INTO catalog_fts VALUES ('course', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER courses_fts_update AFTER UPDATE ON courses BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'course' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES ('course', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER courses_fts_delete AFTER DELETE ON courses BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'course' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER modules_fts_insert AFTER INSERT ON modules BEGIN
+    INSERT INTO catalog_fts VALUES ('module', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER modules_fts_update AFTER UPDATE ON modules BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'module' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES ('module', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER modules_fts_delete AFTER DELETE ON modules BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'module' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER chapters_fts_insert AFTER INSERT ON chapters BEGIN
+    INSERT INTO catalog_fts VALUES ('chapter', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER chapters_fts_update AFTER UPDATE ON chapters BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'chapter' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES ('chapter', new.id, '', new.title, new.description);
+END;
+CREATE TRIGGER chapters_fts_delete AFTER DELETE ON chapters BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'chapter' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER lessons_fts_insert AFTER INSERT ON lessons BEGIN
+    INSERT INTO catalog_fts VALUES
+        ('lesson', new.id, new.id, new.title, new.description || ' ' || new.content);
+END;
+CREATE TRIGGER lessons_fts_update AFTER UPDATE ON lessons BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'lesson' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES
+        ('lesson', new.id, new.id, new.title, new.description || ' ' || new.content);
+END;
+CREATE TRIGGER lessons_fts_delete AFTER DELETE ON lessons BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'lesson' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER sections_fts_insert AFTER INSERT ON lesson_sections BEGIN
+    INSERT INTO catalog_fts VALUES
+        ('section', new.id, new.lesson_id, new.title, new.content);
+END;
+CREATE TRIGGER sections_fts_update AFTER UPDATE ON lesson_sections BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'section' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES
+        ('section', new.id, new.lesson_id, new.title, new.content);
+END;
+CREATE TRIGGER sections_fts_delete AFTER DELETE ON lesson_sections BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'section' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER notes_fts_insert AFTER INSERT ON notes BEGIN
+    INSERT INTO catalog_fts VALUES ('note', new.id, new.lesson_id, new.title, new.content);
+END;
+CREATE TRIGGER notes_fts_update AFTER UPDATE ON notes BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'note' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES ('note', new.id, new.lesson_id, new.title, new.content);
+END;
+CREATE TRIGGER notes_fts_delete AFTER DELETE ON notes BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'note' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER questions_fts_insert AFTER INSERT ON assessment_questions BEGIN
+    INSERT INTO catalog_fts
+    SELECT 'question', new.id, a.lesson_id, new.prompt, new.explanation
+    FROM assessments a WHERE a.id = new.assessment_id;
+END;
+CREATE TRIGGER questions_fts_update AFTER UPDATE ON assessment_questions BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'question' AND entity_id = old.id;
+    INSERT INTO catalog_fts
+    SELECT 'question', new.id, a.lesson_id, new.prompt, new.explanation
+    FROM assessments a WHERE a.id = new.assessment_id;
+END;
+CREATE TRIGGER questions_fts_delete AFTER DELETE ON assessment_questions BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'question' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER bookmarks_fts_insert AFTER INSERT ON lesson_bookmarks
+WHEN new.title != '' BEGIN
+    INSERT INTO catalog_fts VALUES ('bookmark', new.id, new.lesson_id, new.title, '');
+END;
+CREATE TRIGGER bookmarks_fts_update AFTER UPDATE ON lesson_bookmarks BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'bookmark' AND entity_id = old.id;
+    INSERT INTO catalog_fts
+    SELECT 'bookmark', new.id, new.lesson_id, new.title, '' WHERE new.title != '';
+END;
+CREATE TRIGGER bookmarks_fts_delete AFTER DELETE ON lesson_bookmarks BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'bookmark' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER reviews_fts_insert AFTER INSERT ON review_items
+WHEN new.concept != '' BEGIN
+    INSERT INTO catalog_fts
+    VALUES ('review', new.id, new.lesson_id, new.concept, new.source_type || ' ' || new.source_id);
+END;
+CREATE TRIGGER reviews_fts_update AFTER UPDATE ON review_items BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'review' AND entity_id = old.id;
+    INSERT INTO catalog_fts
+    SELECT 'review', new.id, new.lesson_id, new.concept,
+           new.source_type || ' ' || new.source_id WHERE new.concept != '';
+END;
+CREATE TRIGGER reviews_fts_delete AFTER DELETE ON review_items BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'review' AND entity_id = old.id;
+END;
+
+CREATE TRIGGER assessments_fts_insert AFTER INSERT ON assessments BEGIN
+    INSERT INTO catalog_fts VALUES
+        ('assessment', new.id, COALESCE(new.lesson_id, ''), new.title, new.instructions);
+END;
+CREATE TRIGGER assessments_fts_update AFTER UPDATE ON assessments BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'assessment' AND entity_id = old.id;
+    INSERT INTO catalog_fts VALUES
+        ('assessment', new.id, COALESCE(new.lesson_id, ''), new.title, new.instructions);
+END;
+CREATE TRIGGER assessments_fts_delete AFTER DELETE ON assessments BEGIN
+    DELETE FROM catalog_fts WHERE entity_type = 'assessment' AND entity_id = old.id;
+END;
+"#;
+
 pub(super) fn migrate(
     connection: &mut Connection,
     current_version: u32,
@@ -115,6 +400,13 @@ pub(super) fn migrate(
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(INITIAL_SCHEMA)?;
         transaction.pragma_update(None, "user_version", 1)?;
+        transaction.commit()?;
+    }
+    if current_version < 2 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(ACADEMIC_CORE_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 2)?;
         transaction.commit()?;
     }
     Ok(())

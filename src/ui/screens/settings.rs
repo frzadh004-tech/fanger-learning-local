@@ -1,4 +1,4 @@
-use crate::{settings::Settings, theme};
+use crate::{ai::providers::ProviderStore, database::default_database_path, settings::Settings, theme};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -6,7 +6,13 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
 };
 
-pub fn render(frame: &mut ratatui::Frame, area: Rect, settings: &Settings, selected: usize) {
+pub fn render(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    settings: &Settings,
+    providers: &ProviderStore,
+    selected: usize,
+) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
@@ -14,15 +20,9 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, settings: &Settings, selec
     let categories = [
         "General",
         "Appearance",
-        "Interface",
-        "Mouse & Keyboard",
-        "AI Providers",
-        "AI Models",
-        "Learning Preferences",
-        "Storage",
-        "Performance",
-        "Backup",
-        "About",
+        "AI & Models",
+        "Data & Storage",
+        "Keyboard Shortcuts",
     ];
     let left = Block::default()
         .title(" Settings ")
@@ -69,64 +69,68 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, settings: &Settings, selec
                 }
             )));
         }
-        "Appearance" => lines.push(Line::from(format!("Theme: {}", settings.theme))),
-        "Interface" => lines.push(Line::from(format!(
-            "Compact layout: {}",
-            if settings.compact_layout {
-                "Enabled"
-            } else {
-                "Disabled"
-            }
-        ))),
-        "Mouse & Keyboard" => {
+        "Appearance" => {
+            lines.push(Line::from(format!("Theme: {}", settings.theme)));
             lines.push(Line::from(format!(
-                "Mouse enabled: {}",
-                if settings.mouse_enabled {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                }
+                "Compact layout: {}",
+                if settings.compact_layout { "Enabled" } else { "Disabled" }
+            )));
+            lines.push(Line::from(format!(
+                "Mouse support: {}",
+                if settings.mouse_enabled { "Enabled" } else { "Disabled" }
             )));
             lines.push(Line::from(format!(
                 "Bracketed paste: {}",
-                if settings.bracketed_paste {
-                    "Enabled"
-                } else {
-                    "Disabled"
-                }
+                if settings.bracketed_paste { "Enabled" } else { "Disabled" }
             )));
         }
-        "AI Providers" => lines.push(Line::from(
-            "Open the AI Providers screen to configure endpoints.",
-        )),
-        "AI Models" => lines.push(Line::from("Model selection is controlled per provider.")),
-        "Storage" => lines.push(Line::from(format!(
-            "Conversation history limit: {}",
-            settings.max_history
-        ))),
-        "Performance" => lines.push(Line::from(format!(
-            "AI startup status display: {}",
-            if settings.ai_startup_status {
-                "Enabled"
+        "AI & Models" => {
+            if let Some(provider) = providers
+                .active_provider
+                .as_deref()
+                .and_then(|id| providers.providers.iter().find(|provider| provider.id == id))
+                .or_else(|| providers.providers.iter().find(|provider| provider.is_default))
+            {
+                lines.push(Line::from(format!("Active provider: {}", provider.name)));
+                lines.push(Line::from(format!("Model: {}", provider.model)));
+                lines.push(Line::from(format!(
+                    "Connection: {}",
+                    provider.last_test.as_deref().unwrap_or("Not tested")
+                )));
             } else {
-                "Disabled"
+                lines.push(Line::from("No AI provider is configured."));
             }
-        ))),
-        "Backup" => lines.push(Line::from(
-            "Provider and settings files are stored in the configuration directory.",
-        )),
-        "About" => {
-            lines.push(Line::from("Fanger Academy 0.1.0"));
-            lines.push(Line::from(
-                "Terminal-native local-first learning environment.",
-            ));
+            lines.push(Line::from("Enter  Open provider and model settings"));
+        }
+        "Data & Storage" => {
+            lines.push(Line::from(format!(
+                "Academic database: {}",
+                default_database_path()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|_| "Path unavailable".into())
+            )));
+            lines.push(Line::from(format!(
+                "Conversation history limit: {}",
+                settings.max_history
+            )));
+            lines.push(Line::from("Provider keys are stored in the system keyring."));
+        }
+        "Keyboard Shortcuts" => {
+            lines.push(Line::from("Enter  Open the Help Center"));
+            lines.push(Line::from("Ctrl+K  Command palette"));
+            lines.push(Line::from("Ctrl+P  Quick navigation"));
+            lines.push(Line::from("Ctrl+F  Search"));
         }
         _ => {}
     }
     lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "T  Toggle setting  •  N  Edit name  •  S  Save",
-        theme::accent(),
-    )));
+    let hint = match selected {
+        0 => "T Toggle notifications  N Edit name  S Save",
+        1 => "T Compact  A Theme  M Mouse  B Paste  S Save",
+        2 => "Enter Open AI & Models  S Save",
+        3 => "T Change history limit  S Save",
+        _ => "Enter Open Help  S Save",
+    };
+    lines.push(Line::from(Span::styled(hint, theme::accent())));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), ri);
 }

@@ -1,5 +1,11 @@
 use super::{DatabaseError, validate_required};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+static NEXT_ACTIVITY_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgressStatus {
@@ -34,6 +40,7 @@ pub struct LearningProgress {
     pub status: ProgressStatus,
     pub mastery_score: Option<f64>,
     pub last_position: Option<i64>,
+    pub last_section_position: i64,
     pub started_at: Option<String>,
     pub completed_at: Option<String>,
     pub updated_at: String,
@@ -47,6 +54,7 @@ impl LearningProgress {
             status: ProgressStatus::NotStarted,
             mastery_score: None,
             last_position: None,
+            last_section_position: 0,
             started_at: None,
             completed_at: None,
             updated_at: String::new(),
@@ -67,6 +75,11 @@ impl LearningProgress {
         if self.last_position.is_some_and(|position| position < 0) {
             return Err(DatabaseError::InvalidData(
                 "Last position cannot be negative".into(),
+            ));
+        }
+        if self.last_section_position < 0 {
+            return Err(DatabaseError::InvalidData(
+                "Last section position cannot be negative".into(),
             ));
         }
         Ok(())
@@ -105,7 +118,8 @@ impl<'connection> LearningProgressRepository<'connection> {
         self.connection
             .query_row(
                 "SELECT id, lesson_id, status, mastery_score, last_position, started_at, \
-                 completed_at, updated_at FROM learning_progress WHERE id = ?1",
+                 completed_at, updated_at, last_section_position \
+                 FROM learning_progress WHERE id = ?1",
                 [id],
                 row_to_progress,
             )
@@ -120,7 +134,8 @@ impl<'connection> LearningProgressRepository<'connection> {
         self.connection
             .query_row(
                 "SELECT id, lesson_id, status, mastery_score, last_position, started_at, \
-                 completed_at, updated_at FROM learning_progress WHERE lesson_id = ?1",
+                 completed_at, updated_at, last_section_position \
+                 FROM learning_progress WHERE lesson_id = ?1",
                 [lesson_id],
                 row_to_progress,
             )
@@ -133,6 +148,7 @@ impl<'connection> LearningProgressRepository<'connection> {
         let changed = self.connection.execute(
             "UPDATE learning_progress SET lesson_id = ?2, status = ?3, mastery_score = ?4, \
              last_position = ?5, started_at = ?6, completed_at = ?7, \
+             last_section_position = ?8, \
              updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?1",
             params![
                 progress.id,
@@ -141,10 +157,132 @@ impl<'connection> LearningProgressRepository<'connection> {
                 progress.mastery_score,
                 progress.last_position,
                 progress.started_at,
-                progress.completed_at
+                progress.completed_at,
+                progress.last_section_position
             ],
         )?;
         Ok(changed != 0)
+    }
+
+    pub fn save_checkpoint(
+        &self,
+        lesson_id: &str,
+        section_position: i64,
+        reading_position: i64,
+    ) -> Result<LearningProgress, DatabaseError> {
+        validate_required(lesson_id, "Lesson ID")?;
+        if section_position < 0 || reading_position < 0 {
+            return Err(DatabaseError::InvalidData(
+                "Reading position cannot be negative".into(),
+            ));
+        }
+        let progress_id = format!("progress-{lesson_id}");
+        self.connection.execute(
+            "INSERT INTO learning_progress
+             (id, lesson_id, status, last_position, last_section_position, started_at)
+             VALUES (?1, ?2, 'in_progress', ?3, ?4, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(lesson_id) DO UPDATE SET
+               status = 'in_progress',
+               last_position = excluded.last_position,
+               last_section_position = excluded.last_section_position,
+               started_at = COALESCE(learning_progress.started_at, excluded.started_at),
+               completed_at = NULL,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            params![progress_id, lesson_id, reading_position, section_position],
+        )?;
+        self.record_activity(lesson_id, "section_read", Some(section_position))?;
+        self.get_for_lesson(lesson_id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Checkpoint could not be loaded after saving".into())
+        })
+    }
+
+    pub fn start_or_reopen(&self, lesson_id: &str) -> Result<LearningProgress, DatabaseError> {
+        validate_required(lesson_id, "Lesson ID")?;
+        let progress_id = format!("progress-{lesson_id}");
+        self.connection.execute(
+            "INSERT INTO learning_progress (id, lesson_id, status, started_at)
+             VALUES (?1, ?2, 'in_progress', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(lesson_id) DO UPDATE SET
+               status = 'in_progress',
+               completed_at = NULL,
+               started_at = COALESCE(learning_progress.started_at, excluded.started_at),
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            params![progress_id, lesson_id],
+        )?;
+        self.record_activity(lesson_id, "opened", None)?;
+        self.get_for_lesson(lesson_id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Progress could not be loaded after opening".into())
+        })
+    }
+
+    pub fn mark_completed(&self, lesson_id: &str) -> Result<LearningProgress, DatabaseError> {
+        validate_required(lesson_id, "Lesson ID")?;
+        let progress_id = format!("progress-{lesson_id}");
+        self.connection.execute(
+            "INSERT INTO learning_progress
+             (id, lesson_id, status, started_at, completed_at)
+             VALUES (?1, ?2, 'completed', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+                     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+             ON CONFLICT(lesson_id) DO UPDATE SET
+               status = 'completed',
+               started_at = COALESCE(learning_progress.started_at, excluded.started_at),
+               completed_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')",
+            params![progress_id, lesson_id],
+        )?;
+        self.record_activity(lesson_id, "completed", None)?;
+        self.get_for_lesson(lesson_id)?.ok_or_else(|| {
+            DatabaseError::InvalidData("Progress could not be loaded after completion".into())
+        })
+    }
+
+    pub fn most_recent_incomplete_lesson(&self) -> Result<Option<String>, DatabaseError> {
+        self.connection
+            .query_row(
+                "SELECT lesson_id FROM learning_progress
+                 WHERE status = 'in_progress'
+                 ORDER BY updated_at DESC, lesson_id
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(DatabaseError::from)
+    }
+
+    pub fn course_completion(&self, course_id: &str) -> Result<(u64, u64), DatabaseError> {
+        self.connection
+            .query_row(
+                "SELECT COUNT(l.id),
+                        SUM(CASE WHEN p.status = 'completed' THEN 1 ELSE 0 END)
+                 FROM lessons l
+                 JOIN chapters ch ON ch.id = l.chapter_id
+                 JOIN modules m ON m.id = ch.module_id
+                 LEFT JOIN learning_progress p ON p.lesson_id = l.id
+                 WHERE m.course_id = ?1",
+                [course_id],
+                |row| {
+                    let total: i64 = row.get(0)?;
+                    let completed: Option<i64> = row.get(1)?;
+                    Ok((total.max(0) as u64, completed.unwrap_or(0).max(0) as u64))
+                },
+            )
+            .map_err(DatabaseError::from)
+    }
+
+    fn record_activity(
+        &self,
+        lesson_id: &str,
+        event_type: &str,
+        section_position: Option<i64>,
+    ) -> Result<(), DatabaseError> {
+        let id = activity_id();
+        self.connection.execute(
+            "INSERT INTO learning_activity (id, lesson_id, event_type, section_position)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![id, lesson_id, event_type, section_position],
+        )?;
+        Ok(())
     }
 
     pub fn delete(&self, id: &str) -> Result<bool, DatabaseError> {
@@ -175,5 +313,14 @@ fn row_to_progress(row: &rusqlite::Row<'_>) -> rusqlite::Result<LearningProgress
         started_at: row.get(5)?,
         completed_at: row.get(6)?,
         updated_at: row.get(7)?,
+        last_section_position: row.get(8)?,
     })
+}
+
+fn activity_id() -> String {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    let sequence = NEXT_ACTIVITY_ID.fetch_add(1, Ordering::Relaxed);
+    format!("activity-{}-{timestamp}-{sequence}", std::process::id())
 }

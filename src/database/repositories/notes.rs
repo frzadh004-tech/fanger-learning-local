@@ -75,6 +75,17 @@ impl<'connection> NotesRepository<'connection> {
             .map_err(DatabaseError::from)
     }
 
+    pub fn list_recent(&self, limit: usize) -> Result<Vec<Note>, DatabaseError> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut statement = self.connection.prepare(
+            "SELECT id, lesson_id, title, content, created_at, updated_at
+             FROM notes ORDER BY updated_at DESC, id LIMIT ?1",
+        )?;
+        let rows = statement.query_map([limit], row_to_note)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(DatabaseError::from)
+    }
+
     pub fn update(&self, note: &Note) -> Result<bool, DatabaseError> {
         note.validate()?;
         let changed = self.connection.execute(

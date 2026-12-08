@@ -92,6 +92,30 @@ impl Database {
         super::repositories::NotesRepository::new(&self.connection)
     }
 
+    pub fn lesson_sections(&self) -> super::repositories::LessonSectionsRepository<'_> {
+        super::repositories::LessonSectionsRepository::new(&self.connection)
+    }
+
+    pub fn bookmarks(&self) -> super::repositories::BookmarksRepository<'_> {
+        super::repositories::BookmarksRepository::new(&self.connection)
+    }
+
+    pub fn assessments(&self) -> super::repositories::AssessmentsRepository<'_> {
+        super::repositories::AssessmentsRepository::new(&self.connection)
+    }
+
+    pub fn reviews(&self) -> super::repositories::ReviewsRepository<'_> {
+        super::repositories::ReviewsRepository::new(&self.connection)
+    }
+
+    pub fn search(&self) -> super::repositories::SearchRepository<'_> {
+        super::repositories::SearchRepository::new(&self.connection)
+    }
+
+    pub fn dashboard(&self) -> super::repositories::DashboardRepository<'_> {
+        super::repositories::DashboardRepository::new(&self.connection)
+    }
+
     pub fn transaction<T>(
         &mut self,
         operation: impl FnOnce(&super::repositories::Repositories<'_>) -> Result<T, DatabaseError>,

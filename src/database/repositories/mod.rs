@@ -1,18 +1,33 @@
 mod academies;
+mod assessments;
+mod bookmarks;
 mod chapters;
 mod courses;
+mod dashboard;
 mod learning_progress;
+mod lesson_sections;
 mod lessons;
 mod modules;
 mod notes;
+mod reviews;
+mod search;
 
 pub use academies::{AcademiesRepository, Academy};
+pub use assessments::{
+    Assessment, AssessmentQuestion, AssessmentScope, AssessmentSubmission, AssessmentsRepository,
+    GradeResult, QuestionType,
+};
+pub use bookmarks::{Bookmark, BookmarksRepository};
 pub use chapters::{Chapter, ChaptersRepository};
 pub use courses::{Course, CoursesRepository};
+pub use dashboard::{ActiveCourse, DashboardRepository, DashboardSummary, RecentLesson};
 pub use learning_progress::{LearningProgress, LearningProgressRepository, ProgressStatus};
+pub use lesson_sections::{LessonSection, LessonSectionType, LessonSectionsRepository};
 pub use lessons::{Lesson, LessonsRepository};
 pub use modules::{LearningModule, ModulesRepository};
 pub use notes::{Note, NotesRepository};
+pub use reviews::{ReviewItem, ReviewsRepository};
+pub use search::{SearchRepository, SearchResult};
 
 use super::DatabaseError;
 use rusqlite::Connection;
@@ -52,6 +67,30 @@ impl<'connection> Repositories<'connection> {
 
     pub fn notes(&self) -> NotesRepository<'_> {
         NotesRepository::new(self.connection)
+    }
+
+    pub fn lesson_sections(&self) -> LessonSectionsRepository<'_> {
+        LessonSectionsRepository::new(self.connection)
+    }
+
+    pub fn bookmarks(&self) -> BookmarksRepository<'_> {
+        BookmarksRepository::new(self.connection)
+    }
+
+    pub fn assessments(&self) -> AssessmentsRepository<'_> {
+        AssessmentsRepository::new(self.connection)
+    }
+
+    pub fn reviews(&self) -> ReviewsRepository<'_> {
+        ReviewsRepository::new(self.connection)
+    }
+
+    pub fn search(&self) -> SearchRepository<'_> {
+        SearchRepository::new(self.connection)
+    }
+
+    pub fn dashboard(&self) -> DashboardRepository<'_> {
+        DashboardRepository::new(self.connection)
     }
 }
 

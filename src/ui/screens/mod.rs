@@ -1,3 +1,4 @@
+pub mod academic;
 pub mod academies;
 pub mod dashboard;
 pub mod help_center;
