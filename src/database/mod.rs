@@ -56,10 +56,12 @@ mod tests {
         assert!(database.table_exists("assessments").unwrap());
         assert!(database.table_exists("lesson_bookmarks").unwrap());
         assert!(database.table_exists("catalog_fts").unwrap());
+        assert!(database.table_exists("learning_sessions").unwrap());
+        assert!(database.table_exists("assessment_evaluations").unwrap());
     }
 
     #[test]
-    fn version_two_migration_adds_draft_storage_without_changing_existing_content() {
+    fn version_two_migration_adds_drafts_and_learning_tables_without_changing_content() {
         let temporary = TemporaryDatabase::new();
         {
             let connection = rusqlite::Connection::open(&temporary.path).unwrap();
@@ -113,8 +115,13 @@ mod tests {
         }
 
         let database = Database::open(&temporary.path).unwrap();
-        assert_eq!(database.schema_version().unwrap(), 3);
+        assert_eq!(
+            database.schema_version().unwrap(),
+            migrations::CURRENT_VERSION
+        );
         assert!(database.table_exists("lesson_section_drafts").unwrap());
+        assert!(database.table_exists("learning_sessions").unwrap());
+        assert!(database.table_exists("assessment_evaluations").unwrap());
         assert_eq!(
             database.lessons().get("l").unwrap().unwrap().content,
             "accepted legacy text"
@@ -127,6 +134,125 @@ mod tests {
                 .unwrap()
                 .content,
             "Keep this"
+        );
+    }
+
+    #[test]
+    fn learning_sessions_persist_typed_stage_transitions_and_rollback() {
+        let temporary = TemporaryDatabase::new();
+        let mut database = Database::open(&temporary.path).unwrap();
+        database
+            .transaction(|repositories| {
+                repositories
+                    .academies()
+                    .create(&repositories::Academy::new(
+                        "session-a",
+                        "SESSION",
+                        "Session Academy",
+                        "",
+                    ))?;
+                repositories.courses().create(&repositories::Course::new(
+                    "session-c",
+                    "session-a",
+                    "Session Course",
+                ))?;
+                repositories
+                    .modules()
+                    .create(&repositories::LearningModule::new(
+                        "session-m",
+                        "session-c",
+                        "Session Module",
+                    ))?;
+                repositories.chapters().create(&repositories::Chapter::new(
+                    "session-ch",
+                    "session-m",
+                    "Session Chapter",
+                ))?;
+                repositories.lessons().create(&repositories::Lesson::new(
+                    "session-l",
+                    "session-ch",
+                    "Session Lesson",
+                ))?;
+                repositories
+                    .learning_sessions()
+                    .create(&repositories::LearningSession {
+                        id: "session-id".into(),
+                        conversation_id: "conversation-id".into(),
+                        academy_id: "session-a".into(),
+                        course_id: "session-c".into(),
+                        module_id: "session-m".into(),
+                        chapter_id: "session-ch".into(),
+                        lesson_id: "session-l".into(),
+                        current_concept: "Borrowing".into(),
+                        current_section_id: None,
+                        teaching_stage: repositories::TeachingStage::Explanation,
+                        current_exercise: String::new(),
+                        awaiting_evaluation: false,
+                        last_completed_step: String::new(),
+                        status: repositories::LearningSessionStatus::Active,
+                        created_at: String::new(),
+                        updated_at: String::new(),
+                    })?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut session = database
+            .learning_sessions()
+            .get_for_conversation("conversation-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            session.teaching_stage,
+            repositories::TeachingStage::Explanation
+        );
+        session.teaching_stage = session.teaching_stage.next();
+        session.current_exercise = "Explain an immutable borrow".into();
+        session.awaiting_evaluation = true;
+        session.last_completed_step = "example".into();
+        database.learning_sessions().update(&session).unwrap();
+        drop(database);
+
+        let mut database = Database::open(&temporary.path).unwrap();
+        let resumed = database
+            .learning_sessions()
+            .get("session-id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.teaching_stage, repositories::TeachingStage::Example);
+        assert!(resumed.awaiting_evaluation);
+        assert_eq!(resumed.current_exercise, "Explain an immutable borrow");
+
+        let failed = database.transaction(|repositories| {
+            repositories
+                .learning_sessions()
+                .create(&repositories::LearningSession {
+                    id: "rollback-session".into(),
+                    conversation_id: "rollback-conversation".into(),
+                    academy_id: "session-a".into(),
+                    course_id: "session-c".into(),
+                    module_id: "session-m".into(),
+                    chapter_id: "session-ch".into(),
+                    lesson_id: "session-l".into(),
+                    current_concept: String::new(),
+                    current_section_id: None,
+                    teaching_stage: repositories::TeachingStage::Explanation,
+                    current_exercise: String::new(),
+                    awaiting_evaluation: false,
+                    last_completed_step: String::new(),
+                    status: repositories::LearningSessionStatus::Active,
+                    created_at: String::new(),
+                    updated_at: String::new(),
+                })?;
+            Err::<(), _>(DatabaseError::InvalidData("rollback".into()))
+        });
+        assert!(failed.is_err());
+        assert!(
+            database
+                .learning_sessions()
+                .get_for_conversation("rollback-conversation")
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -911,6 +1037,98 @@ mod tests {
                 .score
                 .unwrap(),
             4.5
+        );
+    }
+
+    #[test]
+    fn ai_evaluations_preserve_original_answers_and_reject_unjustified_scores() {
+        use serde_json::json;
+
+        let temporary = TemporaryDatabase::new();
+        let database = Database::open(&temporary.path).unwrap();
+        create_learning_hierarchy(&database);
+        database
+            .assessments()
+            .create(&repositories::Assessment {
+                id: "evaluation-quiz".into(),
+                title: "Short answer".into(),
+                instructions: "Explain the concept.".into(),
+                scope: repositories::AssessmentScope::Lesson("l".into()),
+                difficulty: "beginner".into(),
+                passing_score: 0.7,
+                time_limit_minutes: None,
+                final_mode: false,
+            })
+            .unwrap();
+        database
+            .assessments()
+            .create_question(&repositories::AssessmentQuestion {
+                id: "evaluation-q".into(),
+                assessment_id: "evaluation-quiz".into(),
+                question_type: repositories::QuestionType::ShortAnswer,
+                prompt: "Why does borrowing preserve ownership?".into(),
+                options: Vec::new(),
+                correct_answer: None,
+                explanation: "The owner remains responsible for the value.".into(),
+                points: 1.0,
+                requires_manual_review: false,
+                position: 0,
+            })
+            .unwrap();
+        let submission = database
+            .assessments()
+            .start_submission("evaluation-quiz")
+            .unwrap();
+        let answer = json!("The reference can read the value without taking ownership.");
+        database
+            .assessments()
+            .save_answer(&submission.id, "evaluation-q", answer.clone())
+            .unwrap();
+        database.assessments().submit(&submission.id).unwrap();
+
+        assert!(
+            database
+                .assessments()
+                .save_evaluation(&repositories::AssessmentEvaluation {
+                    id: "low-confidence-eval".into(),
+                    submission_id: submission.id.clone(),
+                    question_id: "evaluation-q".into(),
+                    evaluation_type: repositories::EvaluationType::Ai,
+                    outcome: repositories::EvaluationOutcome::Inconclusive,
+                    confidence: repositories::EvaluationConfidence::Low,
+                    score: Some(0.0),
+                    feedback: "The response is ambiguous.".into(),
+                    evaluated_at: String::new(),
+                })
+                .is_err()
+        );
+        database
+            .assessments()
+            .save_evaluation(&repositories::AssessmentEvaluation {
+                id: "evaluation-1".into(),
+                submission_id: submission.id.clone(),
+                question_id: "evaluation-q".into(),
+                evaluation_type: repositories::EvaluationType::Ai,
+                outcome: repositories::EvaluationOutcome::Partial,
+                confidence: repositories::EvaluationConfidence::Medium,
+                score: None,
+                feedback:
+                    "The answer identifies reading without transfer, but should mention shared access."
+                        .into(),
+                evaluated_at: String::new(),
+            })
+            .unwrap();
+
+        let history = database.assessments().history("evaluation-quiz").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].answers["evaluation-q"], answer);
+        assert_eq!(
+            database
+                .assessments()
+                .evaluations_for_submission(&submission.id)
+                .unwrap()[0]
+                .outcome,
+            repositories::EvaluationOutcome::Partial
         );
     }
 

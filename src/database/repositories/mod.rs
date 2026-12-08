@@ -5,6 +5,7 @@ mod chapters;
 mod courses;
 mod dashboard;
 mod learning_progress;
+mod learning_sessions;
 mod lesson_sections;
 mod lessons;
 mod modules;
@@ -14,14 +15,18 @@ mod search;
 
 pub use academies::{AcademiesRepository, Academy};
 pub use assessments::{
-    Assessment, AssessmentQuestion, AssessmentScope, AssessmentSubmission, AssessmentsRepository,
-    GradeResult, QuestionType,
+    Assessment, AssessmentEvaluation, AssessmentQuestion, AssessmentScope, AssessmentSubmission,
+    AssessmentsRepository, EvaluationConfidence, EvaluationOutcome, EvaluationType, GradeResult,
+    QuestionType,
 };
 pub use bookmarks::{Bookmark, BookmarksRepository};
 pub use chapters::{Chapter, ChaptersRepository};
 pub use courses::{Course, CoursesRepository};
 pub use dashboard::{ActiveCourse, DashboardRepository, DashboardSummary, RecentLesson};
 pub use learning_progress::{LearningProgress, LearningProgressRepository, ProgressStatus};
+pub use learning_sessions::{
+    LearningSession, LearningSessionStatus, LearningSessionsRepository, TeachingStage,
+};
 pub use lesson_sections::{
     LessonSection, LessonSectionDraft, LessonSectionType, LessonSectionsRepository,
 };
@@ -61,6 +66,10 @@ impl<'connection> Repositories<'connection> {
 
     pub fn lessons(&self) -> LessonsRepository<'_> {
         LessonsRepository::new(self.connection)
+    }
+
+    pub fn learning_sessions(&self) -> LearningSessionsRepository<'_> {
+        LearningSessionsRepository::new(self.connection)
     }
 
     pub fn progress(&self) -> LearningProgressRepository<'_> {

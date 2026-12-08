@@ -1,7 +1,7 @@
 use super::DatabaseError;
 use rusqlite::Connection;
 
-pub(super) const CURRENT_VERSION: u32 = 3;
+pub(super) const CURRENT_VERSION: u32 = 4;
 
 pub(super) const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE academies (
@@ -409,6 +409,53 @@ CREATE INDEX idx_lesson_section_drafts_lesson
     ON lesson_section_drafts(lesson_id, position, id);
 "#;
 
+const LEARNING_SESSION_SCHEMA: &str = r#"
+CREATE TABLE learning_sessions (
+    id                    TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    conversation_id       TEXT NOT NULL UNIQUE CHECK (length(trim(conversation_id)) > 0),
+    academy_id            TEXT NOT NULL REFERENCES academies(id) ON DELETE CASCADE,
+    course_id             TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    module_id             TEXT NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
+    chapter_id            TEXT NOT NULL REFERENCES chapters(id) ON DELETE CASCADE,
+    lesson_id             TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    current_concept       TEXT NOT NULL DEFAULT '',
+    current_section_id    TEXT REFERENCES lesson_sections(id) ON DELETE SET NULL,
+    teaching_stage        TEXT NOT NULL DEFAULT 'explanation'
+                          CHECK (teaching_stage IN
+                            ('explanation', 'example', 'understanding_check', 'exercise',
+                             'evaluation', 'reinforcement', 'completed')),
+    current_exercise      TEXT NOT NULL DEFAULT '',
+    awaiting_evaluation   INTEGER NOT NULL DEFAULT 0
+                          CHECK (awaiting_evaluation IN (0, 1)),
+    last_completed_step   TEXT NOT NULL DEFAULT '',
+    session_status        TEXT NOT NULL DEFAULT 'active'
+                          CHECK (session_status IN ('active', 'paused', 'completed')),
+    created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX idx_learning_sessions_lesson_status
+    ON learning_sessions(lesson_id, session_status, updated_at DESC);
+
+CREATE TABLE assessment_evaluations (
+    id              TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    submission_id   TEXT NOT NULL REFERENCES assessment_submissions(id) ON DELETE CASCADE,
+    question_id     TEXT NOT NULL REFERENCES assessment_questions(id) ON DELETE CASCADE,
+    evaluation_type TEXT NOT NULL CHECK (evaluation_type IN ('deterministic', 'ai')),
+    outcome         TEXT NOT NULL CHECK (outcome IN
+                    ('correct', 'incorrect', 'partial', 'inconclusive')),
+    confidence      TEXT NOT NULL CHECK (confidence IN ('high', 'medium', 'low')),
+    score           REAL CHECK (score IS NULL OR score BETWEEN 0 AND 1),
+    feedback        TEXT NOT NULL CHECK (length(trim(feedback)) > 0),
+    evaluated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    UNIQUE (submission_id, question_id),
+    CHECK (score IS NULL OR (outcome != 'inconclusive' AND confidence != 'low'))
+);
+
+CREATE INDEX idx_assessment_evaluations_attempt
+    ON assessment_evaluations(submission_id, evaluated_at);
+"#;
+
 pub(super) fn migrate(
     connection: &mut Connection,
     current_version: u32,
@@ -432,6 +479,13 @@ pub(super) fn migrate(
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(LESSON_DRAFT_SCHEMA)?;
         transaction.pragma_update(None, "user_version", 3)?;
+        transaction.commit()?;
+    }
+    if current_version < 4 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(LEARNING_SESSION_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 4)?;
         transaction.commit()?;
     }
     Ok(())

@@ -155,6 +155,103 @@ pub struct GradeResult {
     pub pending_manual_review: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluationType {
+    Deterministic,
+    Ai,
+}
+
+impl EvaluationType {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Deterministic => "deterministic",
+            Self::Ai => "ai",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluationOutcome {
+    Correct,
+    Incorrect,
+    Partial,
+    Inconclusive,
+}
+
+impl EvaluationOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Correct => "correct",
+            Self::Incorrect => "incorrect",
+            Self::Partial => "partial",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EvaluationConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl EvaluationConfidence {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+impl EvaluationType {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "deterministic" => Some(Self::Deterministic),
+            "ai" => Some(Self::Ai),
+            _ => None,
+        }
+    }
+}
+
+impl EvaluationOutcome {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "correct" => Some(Self::Correct),
+            "incorrect" => Some(Self::Incorrect),
+            "partial" => Some(Self::Partial),
+            "inconclusive" => Some(Self::Inconclusive),
+            _ => None,
+        }
+    }
+}
+
+impl EvaluationConfidence {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "high" => Some(Self::High),
+            "medium" => Some(Self::Medium),
+            "low" => Some(Self::Low),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssessmentEvaluation {
+    pub id: String,
+    pub submission_id: String,
+    pub question_id: String,
+    pub evaluation_type: EvaluationType,
+    pub outcome: EvaluationOutcome,
+    pub confidence: EvaluationConfidence,
+    pub score: Option<f64>,
+    pub feedback: String,
+    pub evaluated_at: String,
+}
+
 pub struct AssessmentsRepository<'connection> {
     connection: &'connection Connection,
 }
@@ -476,6 +573,74 @@ impl<'connection> AssessmentsRepository<'connection> {
             .map_err(DatabaseError::from)
     }
 
+    pub fn save_evaluation(&self, evaluation: &AssessmentEvaluation) -> Result<(), DatabaseError> {
+        validate_required(&evaluation.id, "Evaluation ID")?;
+        validate_required(&evaluation.submission_id, "Submission ID")?;
+        validate_required(&evaluation.question_id, "Question ID")?;
+        validate_required(&evaluation.feedback, "Evaluation feedback")?;
+        if evaluation
+            .score
+            .is_some_and(|score| !score.is_finite() || !(0.0..=1.0).contains(&score))
+        {
+            return Err(DatabaseError::InvalidData(
+                "Evaluation score must be between 0 and 1".into(),
+            ));
+        }
+        if (evaluation.outcome == EvaluationOutcome::Inconclusive
+            || evaluation.confidence == EvaluationConfidence::Low)
+            && evaluation.score.is_some()
+        {
+            return Err(DatabaseError::InvalidData(
+                "Inconclusive or low-confidence evaluations cannot include a score".into(),
+            ));
+        }
+        let belongs_to_submission: bool = self.connection.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM assessment_submissions s
+                JOIN assessment_questions q ON q.assessment_id = s.assessment_id
+                WHERE s.id = ?1 AND q.id = ?2
+            )",
+            params![evaluation.submission_id, evaluation.question_id],
+            |row| row.get(0),
+        )?;
+        if !belongs_to_submission {
+            return Err(DatabaseError::InvalidData(
+                "The evaluated question does not belong to this submission".into(),
+            ));
+        }
+        self.connection.execute(
+            "INSERT INTO assessment_evaluations
+             (id, submission_id, question_id, evaluation_type, outcome, confidence, score, feedback)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                evaluation.id,
+                evaluation.submission_id,
+                evaluation.question_id,
+                evaluation.evaluation_type.as_str(),
+                evaluation.outcome.as_str(),
+                evaluation.confidence.as_str(),
+                evaluation.score,
+                evaluation.feedback
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn evaluations_for_submission(
+        &self,
+        submission_id: &str,
+    ) -> Result<Vec<AssessmentEvaluation>, DatabaseError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id, submission_id, question_id, evaluation_type, outcome, confidence,
+                    score, feedback, evaluated_at
+             FROM assessment_evaluations WHERE submission_id = ?1
+             ORDER BY evaluated_at, id",
+        )?;
+        let rows = statement.query_map([submission_id], row_to_evaluation)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(DatabaseError::from)
+    }
+
     pub fn resume_submission(
         &self,
         assessment_id: &str,
@@ -580,6 +745,35 @@ fn row_to_submission(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssessmentSubm
         started_at: row.get(6)?,
         submitted_at: row.get(7)?,
         reviewed_at: row.get(8)?,
+    })
+}
+
+fn row_to_evaluation(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssessmentEvaluation> {
+    let evaluation_type_raw: String = row.get(3)?;
+    let outcome_raw: String = row.get(4)?;
+    let confidence_raw: String = row.get(5)?;
+    let parse_error = |index, raw: &str| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(format!(
+                "unknown assessment evaluation value: {raw}"
+            ))),
+        )
+    };
+    Ok(AssessmentEvaluation {
+        id: row.get(0)?,
+        submission_id: row.get(1)?,
+        question_id: row.get(2)?,
+        evaluation_type: EvaluationType::parse(&evaluation_type_raw)
+            .ok_or_else(|| parse_error(3, &evaluation_type_raw))?,
+        outcome: EvaluationOutcome::parse(&outcome_raw)
+            .ok_or_else(|| parse_error(4, &outcome_raw))?,
+        confidence: EvaluationConfidence::parse(&confidence_raw)
+            .ok_or_else(|| parse_error(5, &confidence_raw))?,
+        score: row.get(6)?,
+        feedback: row.get(7)?,
+        evaluated_at: row.get(8)?,
     })
 }
 

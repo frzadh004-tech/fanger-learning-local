@@ -94,7 +94,8 @@ pub fn render(
         Paragraph::new(vec![
             Line::from(Span::styled(provider_summary, theme::accent())),
             Line::from(Span::styled(status, theme::muted())),
-            Line::from("[Alt+N] New  [Alt+R] Rename  [Alt+X] Delete  [Alt+C] Clear"),
+            Line::from("[Alt+H] Hint  [Alt+S] Simpler  [Alt+E] Example  [Alt+X] Exercise  [Alt+Down] Next"),
+            Line::from("[Alt+F] Solution  [Alt+V] Review concept  [Alt+N] New conversation  [Alt+R] Rename"),
         ])
         .wrap(Wrap { trim: true }),
         vertical[0],
