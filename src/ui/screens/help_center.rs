@@ -6,7 +6,13 @@ use ratatui::{
     widgets::{Block, Borders, List, ListItem, Paragraph, Wrap},
 };
 
-pub fn render(frame: &mut ratatui::Frame, area: Rect, query: &str, selected: usize, scroll: u16) {
+pub fn render(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    query: &str,
+    selected: usize,
+    scroll: u16,
+) -> Rect {
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
@@ -28,7 +34,11 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, query: &str, selected: usi
             ])
         })
         .collect();
-    frame.render_widget(
+    let mut list_state = ratatui::widgets::ListState::default();
+    if !items.is_empty() {
+        list_state.select(Some(selected.min(items.len() - 1)));
+    }
+    frame.render_stateful_widget(
         List::new(items)
             .highlight_style(
                 Style::default()
@@ -38,6 +48,7 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, query: &str, selected: usi
             )
             .highlight_symbol("› "),
         li,
+        &mut list_state,
     );
 
     let right = Block::default()
@@ -68,4 +79,5 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, query: &str, selected: usi
     } else {
         frame.render_widget(Paragraph::new("No help topic matches your search."), ri);
     }
+    li
 }

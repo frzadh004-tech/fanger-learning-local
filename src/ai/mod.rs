@@ -10,14 +10,3 @@ pub enum AiStatus {
     Starting,
     Error,
 }
-
-impl AiStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            AiStatus::Offline => "OFFLINE",
-            AiStatus::Ready => "READY",
-            AiStatus::Starting => "STARTING",
-            AiStatus::Error => "ERROR",
-        }
-    }
-}

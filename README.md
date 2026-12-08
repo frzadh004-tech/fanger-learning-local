@@ -10,17 +10,17 @@ cargo run
 
 ## Keyboard shortcuts
 
-- `Ctrl+K` — command palette
-- `Ctrl+P` — quick navigation
-- `Ctrl+F` — search the academy catalog
-- `Ctrl+L` — continue learning
-- `Ctrl+T` — AI tutor
-- `D`, `C`, `A`, `L`, `E`, `S`, `G` — switch screens
+- `Ctrl+K` / `Ctrl+P` — command palette
+- `Ctrl+F` — search the catalog (`Tutor` searches conversations)
+- `Ctrl+L` — resume the most recent unfinished lesson
+- `T` / `Ctrl+T` — AI Assistant
+- `D`, `A`, `C`, `F`, `S`, `G` — Dashboard, Academies, Learning, Search, Statistics, Settings
 - `?` — keyboard shortcuts
-- `Esc` — close an overlay or return
+- `Esc` — close an overlay, stop generation, or return to Dashboard
 - `Q` / `Ctrl+C` — quit
-- `P` — AI Provider Manager
+- `P` — AI & Models (from the AI Assistant use `Alt+P`)
 - `H` / `?` — Help Center
+- `Alt+N`, `Alt+R`, `Alt+X`, `Alt+C` — new, rename, delete, or clear a conversation
 
 ## Phase 1.5 features
 
@@ -110,9 +110,9 @@ original stores:
 
 ## Phase 2.3 Persistent academic catalog
 
-The Academies screen now reads its catalog exclusively through the SQLite
-repositories. It supports navigation from academies through courses, modules,
-chapters, and lesson metadata, plus create and edit workflows at each level.
+The Academies screen reads its catalog exclusively through SQLite repositories.
+It supports navigation from academies through courses, modules, chapters, and
+lesson metadata, plus create and edit workflows at each level.
 Use `N` to add an item, `U` to update the selected item, `Enter` to open it,
 `Esc` to return, and `Ctrl+F` to search the current level. Academy deletion
 requires explicit `Y` confirmation; academies containing learning progress,
@@ -120,8 +120,14 @@ notes, assessment attempts, or review records are protected from deletion.
 
 An empty catalog is not seeded automatically. Start with `N` on the Academies
 screen and add catalog structure as needed. Lesson creation stores metadata
-only; it does not generate lesson content. The existing schema is unchanged.
-Assessment-attempt and review-item tables exist but do not yet have repositories.
+only; it does not generate lesson content.
+
+The database has a backward-compatible schema-v2 migration for structured
+lesson sections, bookmarks, assessments and submissions, review history,
+learning activity, and full-text catalog search. Existing version-1 records
+are preserved. The reader, progress/resume flow, notes, bookmarks, reviews,
+assessment attempts, search, and persisted dashboard summaries use typed
+repositories. Labs are not implemented and do not execute code or commands.
 
 Run the isolated database and application tests with:
 

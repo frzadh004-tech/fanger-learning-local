@@ -19,8 +19,8 @@ impl Screen {
     pub fn title(self) -> &'static str {
         match self {
             Screen::Dashboard => "Dashboard",
-            Screen::ContinueLearning => "Continue Learning",
-            Screen::Academies => "Explore Academies",
+            Screen::ContinueLearning => "Learning",
+            Screen::Academies => "My Academies",
             Screen::Notes => "Learning Notes",
             Screen::Reviews => "Review Center",
             Screen::Search => "Search",

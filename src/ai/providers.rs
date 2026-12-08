@@ -54,7 +54,7 @@ impl Default for ProviderConfig {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ProviderStore {
     pub providers: Vec<ProviderConfig>,
     pub active_provider: Option<String>,
@@ -64,32 +64,69 @@ impl ProviderStore {
     pub fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|p| p.join("fanger-academy").join("providers.toml"))
     }
-    pub fn load() -> Self {
+    pub fn load_with_error() -> (Self, Option<String>) {
         let Some(path) = Self::path() else {
-            return Self::default();
+            return (
+                Self::default(),
+                Some("Could not resolve configuration directory".into()),
+            );
         };
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|text| toml::from_str(&text).ok())
-            .unwrap_or_default()
+        match path.try_exists() {
+            Ok(false) => (Self::default(), None),
+            Ok(true) => match Self::load_from_path(&path) {
+                Ok(store) => (store, None),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!(
+                        "Could not load provider configuration at {}: {error}",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(error) => (
+                Self::default(),
+                Some(format!(
+                    "Could not inspect provider configuration at {}: {error}",
+                    path.display()
+                )),
+            ),
+        }
     }
+
+    fn load_from_path(path: &std::path::Path) -> Result<Self, String> {
+        let contents = fs::read_to_string(path).map_err(|error| error.to_string())?;
+        toml::from_str(&contents).map_err(|error| error.to_string())
+    }
+
     pub fn save(&self) -> Result<(), String> {
         let path =
             Self::path().ok_or_else(|| "Could not resolve configuration directory".to_string())?;
-        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        self.save_to_path(&path)
+    }
+
+    fn save_to_path(&self, path: &std::path::Path) -> Result<(), String> {
+        fs::create_dir_all(path.parent().ok_or("Provider path has no parent")?)
+            .map_err(|e| e.to_string())?;
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(&path, text).map_err(|e| e.to_string())?;
+        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        fs::write(&temporary, text).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        fs::rename(temporary, path).map_err(|e| e.to_string())
     }
 }
 
 pub fn validate(provider: &ProviderConfig) -> Result<(), String> {
+    if provider.id.trim().is_empty() {
+        return Err("Provider identifier cannot be empty".into());
+    }
+    if provider.name.trim().is_empty() {
+        return Err("Provider name cannot be empty".into());
+    }
     let url = reqwest::Url::parse(&provider.base_url).map_err(|_| "Invalid URL".to_string())?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err("URL must use http or https".into());
@@ -208,6 +245,18 @@ mod tests {
     }
 
     #[test]
+    fn rejects_empty_provider_identity() {
+        let provider = ProviderConfig {
+            name: "  ".into(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            validate(&provider).unwrap_err(),
+            "Provider name cannot be empty"
+        );
+    }
+
+    #[test]
     fn provider_store_serializes_without_secrets() {
         let provider = ProviderConfig {
             api_key_stored: true,
@@ -220,5 +269,33 @@ mod tests {
         let serialized = toml::to_string(&store).unwrap();
         assert!(serialized.contains("provider-1"));
         assert!(!serialized.contains("sk-"));
+    }
+
+    #[test]
+    fn provider_configuration_persists_without_exposing_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "fanger-academy-provider-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = root.join("providers.toml");
+        let store = ProviderStore {
+            providers: vec![ProviderConfig {
+                id: "local-test".into(),
+                name: "Local test".into(),
+                model: "test-model".into(),
+                api_key_stored: true,
+                ..ProviderConfig::default()
+            }],
+            active_provider: Some("local-test".into()),
+        };
+        store.save_to_path(&path).unwrap();
+        let restored = ProviderStore::load_from_path(&path).unwrap();
+        assert_eq!(restored.active_provider.as_deref(), Some("local-test"));
+        assert_eq!(restored.providers[0].model, "test-model");
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("api_key_stored = true"));
+        assert!(!saved.contains("test-key-value"));
+        fs::remove_dir_all(root).unwrap();
     }
 }

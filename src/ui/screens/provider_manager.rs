@@ -12,11 +12,18 @@ pub fn render(
     store: &ProviderStore,
     selected: usize,
     status: &str,
-) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-        .split(area);
+) -> Rect {
+    let columns = if area.width < 90 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+            .split(area)
+    };
     let list_block = Block::default()
         .title(" AI Providers ")
         .borders(Borders::ALL)
@@ -36,11 +43,12 @@ pub fn render(
         } else {
             "DISABLED"
         };
-        let default = if provider.is_default {
-            " • DEFAULT"
-        } else {
-            ""
-        };
+        let is_active = store
+            .active_provider
+            .as_deref()
+            .map(|id| id == provider.id)
+            .unwrap_or(provider.is_default);
+        let default = if is_active { " • ACTIVE" } else { "" };
         let style = if i == selected {
             Style::default()
                 .fg(theme::CYAN)
@@ -80,7 +88,7 @@ pub fn render(
         .get(selected)
         .map(|p| {
             format!(
-                "{}\n{}\nModel: {}\nEndpoint: {}\nLast test: {}\nLatency: {}\nHistory: {}",
+                "{}\n{}\nModel: {}\nEndpoint: {}\nConnection test: {}\nLatency: {}\nTests saved: {}",
                 p.name,
                 if p.enabled { "Enabled" } else { "Disabled" },
                 p.model,
@@ -99,15 +107,13 @@ pub fn render(
             Line::from(""),
             Line::from(Span::styled(status, theme::accent())),
             Line::from(""),
-            Line::from("A  Add provider"),
-            Line::from("E  Edit provider"),
-            Line::from("T  Test connection"),
-            Line::from("D  Set as default"),
-            Line::from("I  Enable / disable"),
-            Line::from("R  Remove provider"),
-            Line::from("Esc  Return"),
+            Line::from("A Add  E Edit  T Test connection"),
+            Line::from("D Activate  I Enable / disable"),
+            Line::from("B Duplicate  R Delete  S Save"),
+            Line::from("Esc Return"),
         ])
         .wrap(Wrap { trim: true }),
         detail_inner,
     );
+    list_inner
 }

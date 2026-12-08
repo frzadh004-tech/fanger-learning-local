@@ -174,7 +174,7 @@ pub fn render_notes(
     notes: &[Note],
     selected: usize,
     message: &str,
-) {
+) -> Rect {
     let panes = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
@@ -233,6 +233,7 @@ pub fn render_notes(
     )));
     lines.push(Line::from(Span::styled(message, theme::muted())));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    list_inner
 }
 
 pub fn render_search(
@@ -242,7 +243,7 @@ pub fn render_search(
     results: &[crate::database::repositories::SearchResult],
     selected: usize,
     message: &str,
-) {
+) -> Rect {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(6)])
@@ -304,6 +305,7 @@ pub fn render_search(
             1,
         ),
     );
+    inner
 }
 
 pub fn render_reviews(
@@ -312,7 +314,7 @@ pub fn render_reviews(
     reviews: &[ReviewItem],
     selected: usize,
     message: &str,
-) {
+) -> Rect {
     let items = reviews
         .iter()
         .map(|review| {
@@ -364,6 +366,7 @@ pub fn render_reviews(
             ),
         );
     }
+    inner
 }
 
 pub struct AssessmentView<'a> {
@@ -375,7 +378,11 @@ pub struct AssessmentView<'a> {
     pub message: &'a str,
 }
 
-pub fn render_assessments(frame: &mut ratatui::Frame, area: Rect, view: AssessmentView<'_>) {
+pub fn render_assessments(
+    frame: &mut ratatui::Frame,
+    area: Rect,
+    view: AssessmentView<'_>,
+) -> Rect {
     let block = Block::default()
         .title(" Assessments ")
         .borders(Borders::ALL)
@@ -412,7 +419,7 @@ pub fn render_assessments(frame: &mut ratatui::Frame, area: Rect, view: Assessme
     } else if view.assessments.is_empty() {
         lines.push(Line::from("No assessments have been created."));
         lines.push(Line::from(
-            "Assessment creation is available through the typed database repository.",
+            "Create an assessment from a lesson with Q. Manual-review UI is unavailable.",
         ));
     } else {
         lines.extend(
@@ -438,6 +445,7 @@ pub fn render_assessments(frame: &mut ratatui::Frame, area: Rect, view: Assessme
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(view.message, theme::muted())));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    inner
 }
 
 fn render_empty(frame: &mut ratatui::Frame, area: Rect, title: &str, message: &str) {

@@ -1,4 +1,6 @@
-use crate::{ai::providers::ProviderStore, database::default_database_path, settings::Settings, theme};
+use crate::{
+    ai::providers::ProviderStore, database::default_database_path, settings::Settings, theme,
+};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -12,11 +14,18 @@ pub fn render(
     settings: &Settings,
     providers: &ProviderStore,
     selected: usize,
-) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
-        .split(area);
+) -> Rect {
+    let cols = if area.width < 80 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(7), Constraint::Min(6)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(32), Constraint::Percentage(68)])
+            .split(area)
+    };
     let categories = [
         "General",
         "Appearance",
@@ -60,36 +69,53 @@ pub fn render(
     match category {
         "General" => {
             lines.push(Line::from(format!("Display name: {}", settings.user_name)));
+        }
+        "Appearance" => {
+            lines.push(Line::from(format!("Theme: {}", settings.theme)));
+            lines.push(Line::from(
+                "Theme switching is not available in this build.",
+            ));
             lines.push(Line::from(format!(
-                "Notifications: {}",
-                if settings.notifications {
+                "Compact layout: {}",
+                if settings.compact_layout {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }
+            )));
+            lines.push(Line::from(format!(
+                "Mouse support: {}",
+                if settings.mouse_enabled {
+                    "Enabled"
+                } else {
+                    "Disabled"
+                }
+            )));
+            lines.push(Line::from(format!(
+                "Bracketed paste: {}",
+                if settings.bracketed_paste {
                     "Enabled"
                 } else {
                     "Disabled"
                 }
             )));
         }
-        "Appearance" => {
-            lines.push(Line::from(format!("Theme: {}", settings.theme)));
-            lines.push(Line::from(format!(
-                "Compact layout: {}",
-                if settings.compact_layout { "Enabled" } else { "Disabled" }
-            )));
-            lines.push(Line::from(format!(
-                "Mouse support: {}",
-                if settings.mouse_enabled { "Enabled" } else { "Disabled" }
-            )));
-            lines.push(Line::from(format!(
-                "Bracketed paste: {}",
-                if settings.bracketed_paste { "Enabled" } else { "Disabled" }
-            )));
-        }
         "AI & Models" => {
             if let Some(provider) = providers
                 .active_provider
                 .as_deref()
-                .and_then(|id| providers.providers.iter().find(|provider| provider.id == id))
-                .or_else(|| providers.providers.iter().find(|provider| provider.is_default))
+                .and_then(|id| {
+                    providers
+                        .providers
+                        .iter()
+                        .find(|provider| provider.id == id)
+                })
+                .or_else(|| {
+                    providers
+                        .providers
+                        .iter()
+                        .find(|provider| provider.is_default)
+                })
             {
                 lines.push(Line::from(format!("Active provider: {}", provider.name)));
                 lines.push(Line::from(format!("Model: {}", provider.model)));
@@ -113,7 +139,9 @@ pub fn render(
                 "Conversation history limit: {}",
                 settings.max_history
             )));
-            lines.push(Line::from("Provider keys are stored in the system keyring."));
+            lines.push(Line::from(
+                "Provider keys are stored in the system keyring.",
+            ));
         }
         "Keyboard Shortcuts" => {
             lines.push(Line::from("Enter  Open the Help Center"));
@@ -125,12 +153,13 @@ pub fn render(
     }
     lines.push(Line::from(""));
     let hint = match selected {
-        0 => "T Toggle notifications  N Edit name  S Save",
-        1 => "T Compact  A Theme  M Mouse  B Paste  S Save",
+        0 => "N Edit name  S Save",
+        1 => "T Compact layout  M Mouse  B Paste  S Save",
         2 => "Enter Open AI & Models  S Save",
         3 => "T Change history limit  S Save",
         _ => "Enter Open Help  S Save",
     };
     lines.push(Line::from(Span::styled(hint, theme::accent())));
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), ri);
+    li
 }

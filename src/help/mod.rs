@@ -25,7 +25,7 @@ pub fn articles() -> Vec<Article> {
         Article {
             category: "AI Assistant",
             title: "Create a provider",
-            body: "Open AI Providers, press A, and complete the provider form. Configure a name, Local or Remote type, base URL, model ID, limits, and timeout. Save with Enter. Editing resumes from the selected provider.",
+            body: "Open Settings → AI & Models (or press P outside the chat), choose A, and complete the provider form. Configure a name, Local or Remote type, base URL, model ID, limits, and timeout. Press T on the Type field to switch provider kind; API keys are masked and saved in the system keyring.",
         },
         Article {
             category: "AI Assistant",
@@ -59,8 +59,8 @@ pub fn articles() -> Vec<Article> {
         },
         Article {
             category: "Practical Laboratories",
-            title: "Lab safety",
-            body: "Lab work occurs in isolated workspaces. Commands require explicit confirmation. The application never requests root privileges automatically. Reset operations may discard lab changes only after confirmation.",
+            title: "Labs availability",
+            body: "Interactive labs are not implemented yet. The Labs screen does not execute code or shell commands. Use lessons and assessments for the currently supported learning workflows.",
         },
         Article {
             category: "Knowledge Library",
@@ -70,7 +70,7 @@ pub fn articles() -> Vec<Article> {
         Article {
             category: "Settings",
             title: "Appearance and input",
-            body: "Use mouse or keyboard controls without changing your workflow. Small terminals automatically simplify the layout. If mouse support is unavailable, all functions remain keyboard accessible.",
+            body: "Settings include display name, compact layout, mouse support, bracketed paste, AI providers and models, conversation history limit, and shortcuts. Theme switching is not currently available. Press S to save setting changes.",
         },
         Article {
             category: "Troubleshooting",

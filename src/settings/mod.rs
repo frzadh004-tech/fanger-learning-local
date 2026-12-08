@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub user_name: String,
     pub theme: String,
@@ -32,11 +33,33 @@ impl Settings {
     pub fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|p| p.join("fanger-academy").join("settings.toml"))
     }
-    pub fn load() -> Self {
-        let Some(p) = Self::path() else {
-            return Self::default();
+    pub fn load_with_error() -> (Self, Option<String>) {
+        let Some(path) = Self::path() else {
+            return (
+                Self::default(),
+                Some("Could not resolve settings directory".into()),
+            );
         };
-        Self::load_from_path(&p).unwrap_or_default()
+        match path.try_exists() {
+            Ok(false) => (Self::default(), None),
+            Ok(true) => match Self::load_from_path(&path) {
+                Ok(settings) => (settings, None),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!(
+                        "Could not load settings at {}: {error}",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(error) => (
+                Self::default(),
+                Some(format!(
+                    "Could not inspect settings at {}: {error}",
+                    path.display()
+                )),
+            ),
+        }
     }
 
     fn load_from_path(path: &std::path::Path) -> Result<Self, String> {

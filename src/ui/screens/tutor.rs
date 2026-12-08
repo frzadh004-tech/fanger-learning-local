@@ -18,11 +18,19 @@ pub fn render(
     draft_messages: &[ChatMessage],
     conversation_search: &str,
     scroll: u16,
+    provider_summary: &str,
 ) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
-        .split(area);
+    let cols = if area.width < 90 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Min(8)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
+            .split(area)
+    };
     let left = Block::default()
         .title(if conversation_search.is_empty() {
             " Conversations "
@@ -68,17 +76,27 @@ pub fn render(
     frame.render_widget(right, cols[1]);
     let vertical = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(5),
-            Constraint::Length(7),
-        ])
+        .constraints(if area.height < 20 {
+            [
+                Constraint::Length(2),
+                Constraint::Min(1),
+                Constraint::Length(4),
+            ]
+        } else {
+            [
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(7),
+            ]
+        })
         .split(ri);
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(status, theme::accent()),
-            Span::raw("  [N] New  [R] Rename  [X] Delete  [C] Clear"),
-        ])),
+        Paragraph::new(vec![
+            Line::from(Span::styled(provider_summary, theme::accent())),
+            Line::from(Span::styled(status, theme::muted())),
+            Line::from("[Alt+N] New  [Alt+R] Rename  [Alt+X] Delete  [Alt+C] Clear"),
+        ])
+        .wrap(Wrap { trim: true }),
         vertical[0],
     );
 
@@ -106,7 +124,13 @@ pub fn render(
         }
         lines.push(Line::from(""));
     }
-    if draft_messages.is_empty() {
+    if draft_messages.is_empty() && provider_summary.starts_with("No AI provider") {
+        lines.push(Line::from(Span::styled(
+            "AI is optional. Configure a provider to start a conversation.",
+            theme::title(),
+        )));
+        lines.push(Line::from("Press Alt+P or Ctrl+K, then open AI & Models."));
+    } else if draft_messages.is_empty() {
         lines.push(Line::from(Span::styled(
             "Start a real conversation with the selected provider.",
             theme::muted(),
@@ -141,15 +165,15 @@ pub fn render(
     frame.render_widget(
         Paragraph::new(vec![
             Line::from(vec![
-                Span::styled("Explain more deeply", theme::accent()),
+                Span::styled("[Alt+E] Explain", theme::accent()),
                 Span::raw("  •  "),
-                Span::styled("Give an example", theme::accent()),
+                Span::styled("[Alt+G] Example", theme::accent()),
                 Span::raw("  •  "),
-                Span::styled("Hint", theme::accent()),
+                Span::styled("[Alt+S] Summarize", theme::accent()),
             ]),
             Line::from(vec![
                 Span::styled("[Enter] Send", theme::accent()),
-                Span::raw("  [Esc] Stop  [Ctrl+T] Provider"),
+                Span::raw("  [Esc] Stop / Back  [Alt+P] AI settings"),
             ]),
         ]),
         il[1],

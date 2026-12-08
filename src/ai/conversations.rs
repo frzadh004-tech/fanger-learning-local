@@ -17,7 +17,7 @@ pub struct Conversation {
     pub messages: Vec<ChatMessage>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ConversationStore {
     pub conversations: Vec<Conversation>,
 }
@@ -26,11 +26,33 @@ impl ConversationStore {
     pub fn path() -> Option<PathBuf> {
         dirs::config_dir().map(|p| p.join("fanger-academy").join("conversations.json"))
     }
-    pub fn load() -> Self {
+    pub fn load_with_error() -> (Self, Option<String>) {
         let Some(path) = Self::path() else {
-            return Self::default();
+            return (
+                Self::default(),
+                Some("Could not resolve configuration directory".into()),
+            );
         };
-        Self::load_from_path(&path).unwrap_or_default()
+        match path.try_exists() {
+            Ok(false) => (Self::default(), None),
+            Ok(true) => match Self::load_from_path(&path) {
+                Ok(store) => (store, None),
+                Err(error) => (
+                    Self::default(),
+                    Some(format!(
+                        "Could not load conversation history at {}: {error}",
+                        path.display()
+                    )),
+                ),
+            },
+            Err(error) => (
+                Self::default(),
+                Some(format!(
+                    "Could not inspect conversation history at {}: {error}",
+                    path.display()
+                )),
+            ),
+        }
     }
 
     fn load_from_path(path: &std::path::Path) -> Result<Self, String> {

@@ -97,6 +97,7 @@ pub struct AssessmentForm {
 pub struct App {
     database: Database,
     pub screen: Screen,
+    pub provider_return_screen: Screen,
     pub ai_status: AiStatus,
     pub palette_open: bool,
     pub help_open: bool,
@@ -107,6 +108,7 @@ pub struct App {
     pub catalog_list_offset: usize,
     pub catalog_form_rect: Rect,
     pub workspace_selected: usize,
+    pub workspace_list_rect: Rect,
     pub active_lesson_id: Option<String>,
     pub reader_section_selected: usize,
     pub reader_scroll: u16,
@@ -124,7 +126,9 @@ pub struct App {
     pub palette_input: String,
     pub message: String,
     pub provider_store: ProviderStore,
+    pub provider_load_error: Option<String>,
     pub provider_selected: usize,
+    pub provider_list_rect: Rect,
     pub provider_status: String,
     pub help_search: String,
     pub help_selected: usize,
@@ -137,6 +141,7 @@ pub struct App {
     pub provider_api_key: String,
     pub provider_field: usize,
     pub conversation_store: ConversationStore,
+    pub conversation_load_error: Option<String>,
     pub conversation_selected: usize,
     pub chat_input: String,
     pub chat_status: String,
@@ -147,7 +152,9 @@ pub struct App {
     pub provider_form_rect: Rect,
     pub provider_header_input: String,
     pub settings: crate::settings::Settings,
+    pub settings_load_error: Option<String>,
     pub settings_selected: usize,
+    pub settings_list_rect: Rect,
     pub settings_name_editing: bool,
     pub settings_name_backup: String,
     pub conversation_search: String,
@@ -163,10 +170,13 @@ pub struct App {
 
 impl App {
     pub fn new(database: Database) -> Result<Self, crate::database::DatabaseError> {
-        let store = ProviderStore::load();
+        let (store, provider_load_error) = ProviderStore::load_with_error();
+        let (conversation_store, conversation_load_error) = ConversationStore::load_with_error();
+        let (settings, settings_load_error) = crate::settings::Settings::load_with_error();
         let app = Self {
             database,
             screen: Screen::Dashboard,
+            provider_return_screen: Screen::Dashboard,
             ai_status: AiStatus::Offline,
             palette_open: false,
             help_open: false,
@@ -177,6 +187,7 @@ impl App {
             catalog_list_offset: 0,
             catalog_form_rect: Rect::new(0, 0, 0, 0),
             workspace_selected: 0,
+            workspace_list_rect: Rect::new(0, 0, 0, 0),
             active_lesson_id: None,
             reader_section_selected: 0,
             reader_scroll: 0,
@@ -192,10 +203,16 @@ impl App {
             assessment_form_rect: Rect::new(0, 0, 0, 0),
             search: String::new(),
             palette_input: String::new(),
-            message: "Ready".into(),
+            message: settings_load_error
+                .clone()
+                .unwrap_or_else(|| "Ready".into()),
             provider_store: store,
+            provider_load_error: provider_load_error.clone(),
             provider_selected: 0,
-            provider_status: "Provider configuration loaded".into(),
+            provider_list_rect: Rect::new(0, 0, 0, 0),
+            provider_status: provider_load_error
+                .clone()
+                .unwrap_or_else(|| "Provider configuration loaded".into()),
             help_search: String::new(),
             help_selected: 0,
             help_scroll: 0,
@@ -206,18 +223,23 @@ impl App {
             provider_form: None,
             provider_api_key: String::new(),
             provider_field: 0,
-            conversation_store: ConversationStore::load(),
+            conversation_store,
+            conversation_load_error: conversation_load_error.clone(),
             conversation_selected: 0,
             chat_input: String::new(),
-            chat_status: "No provider tested".into(),
+            chat_status: conversation_load_error
+                .clone()
+                .unwrap_or_else(|| "No provider tested".into()),
             chat_generating: false,
             chat_rx: None,
             chat_stop: None,
             active_chat_conversation_id: None,
             provider_form_rect: Rect::new(0, 0, 0, 0),
             provider_header_input: String::new(),
-            settings: crate::settings::Settings::load(),
+            settings,
+            settings_load_error: settings_load_error.clone(),
             settings_selected: 0,
+            settings_list_rect: Rect::new(0, 0, 0, 0),
             settings_name_editing: false,
             settings_name_backup: String::new(),
             conversation_search: String::new(),
@@ -493,20 +515,34 @@ fn delete_last_message(app: &mut App) {
         app.chat_status = "Wait for the current response before deleting messages".into();
         return;
     }
-    if let Some(conv) = app
+    let removed = if let Some(conv) = app
         .conversation_store
         .conversations
         .get_mut(app.conversation_selected)
     {
-        conv.messages.pop();
-        let _ = app.conversation_store.save();
-        app.chat_status = "Last message deleted".into();
+        conv.messages.pop()
+    } else {
+        None
+    };
+    if let Some(message) = removed {
+        match app.conversation_store.save() {
+            Ok(()) => app.chat_status = "Last message deleted".into(),
+            Err(error) => {
+                if let Some(conversation) = app
+                    .conversation_store
+                    .conversations
+                    .get_mut(app.conversation_selected)
+                {
+                    conversation.messages.push(message);
+                }
+                app.chat_status = format!("Could not save message deletion: {error}");
+            }
+        }
     }
 }
 
 fn toggle_setting(settings: &mut crate::settings::Settings, selected: usize) -> bool {
     match selected {
-        0 => settings.notifications = !settings.notifications,
         1 => settings.compact_layout = !settings.compact_layout,
         3 => {
             settings.max_history = if settings.max_history >= 200 {
@@ -615,6 +651,7 @@ fn send_chat(app: &mut App) {
         .get(app.conversation_selected)
         .map(|c| c.messages.clone())
         .unwrap_or_default();
+    let messages = conversation_messages_for_request(&messages, app.settings.max_history);
     let (tx, rx) = mpsc::channel();
     app.chat_rx = Some(rx);
     let stop = Arc::new(AtomicBool::new(false));
@@ -770,6 +807,41 @@ fn send_chat(app: &mut App) {
     });
 }
 
+fn active_provider_summary(store: &ProviderStore) -> String {
+    let active = store
+        .active_provider
+        .as_deref()
+        .and_then(|id| store.providers.iter().find(|provider| provider.id == id))
+        .or_else(|| store.providers.iter().find(|provider| provider.is_default));
+    match active {
+        Some(provider) => format!(
+            "AI: {} · {} · {}",
+            provider.name,
+            provider.model,
+            provider.last_test.as_deref().unwrap_or("not tested")
+        ),
+        None => "No AI provider configured · Alt+P or Ctrl+K → AI & Models".into(),
+    }
+}
+
+fn conversation_messages_for_request(
+    messages: &[ChatMessage],
+    max_history: u32,
+) -> Vec<ChatMessage> {
+    let mut messages = messages.to_vec();
+    if messages.last().is_some_and(|message| {
+        message.role == "assistant"
+            && message.status == MessageStatus::Streaming
+            && message.content.is_empty()
+    }) {
+        messages.pop();
+    }
+    let limit = usize::try_from(max_history).unwrap_or(usize::MAX);
+    let first = messages.len().saturating_sub(limit);
+    messages.drain(..first);
+    messages
+}
+
 async fn wait_for_stop(stop: &AtomicBool) {
     while !stop.load(Ordering::Relaxed) {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -800,7 +872,11 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
     match kind {
         MouseEventKind::ScrollDown => {
             if app.help_open || app.screen == Screen::Help {
-                app.help_scroll = app.help_scroll.saturating_add(1);
+                if interaction::contains(app.workspace_list_rect, column, row) {
+                    move_help_selection(app, 1);
+                } else {
+                    app.help_scroll = app.help_scroll.saturating_add(1);
+                }
             } else if app.screen == Screen::Academies {
                 move_catalog_selection(app, 1);
             } else if app.screen == Screen::Tutor {
@@ -817,11 +893,20 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                     .provider_selected
                     .saturating_add(1)
                     .min(app.provider_store.providers.len().saturating_sub(1));
+            } else if matches!(
+                app.screen,
+                Screen::Notes | Screen::Reviews | Screen::Search | Screen::Examinations
+            ) {
+                move_workspace_selection(app, 1);
             }
         }
         MouseEventKind::ScrollUp => {
             if app.help_open || app.screen == Screen::Help {
-                app.help_scroll = app.help_scroll.saturating_sub(1);
+                if interaction::contains(app.workspace_list_rect, column, row) {
+                    move_help_selection(app, -1);
+                } else {
+                    app.help_scroll = app.help_scroll.saturating_sub(1);
+                }
             } else if app.screen == Screen::Academies {
                 move_catalog_selection(app, -1);
             } else if app.screen == Screen::Tutor {
@@ -832,6 +917,11 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 }
             } else if app.screen == Screen::Providers {
                 app.provider_selected = app.provider_selected.saturating_sub(1);
+            } else if matches!(
+                app.screen,
+                Screen::Notes | Screen::Reviews | Screen::Search | Screen::Examinations
+            ) {
+                move_workspace_selection(app, -1);
             }
         }
         MouseEventKind::Down(_) => {
@@ -890,6 +980,29 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 }
                 return;
             }
+            if matches!(
+                app.screen,
+                Screen::Notes
+                    | Screen::Reviews
+                    | Screen::Search
+                    | Screen::Examinations
+                    | Screen::Help
+            ) && interaction::contains(app.workspace_list_rect, column, row)
+            {
+                let row_offset = row.saturating_sub(app.workspace_list_rect.y) as usize;
+                let item_height = if app.screen == Screen::Examinations {
+                    1
+                } else {
+                    2
+                };
+                let selected = row_offset / item_height;
+                if app.screen == Screen::Help {
+                    app.help_selected = selected;
+                } else if app.screen != Screen::Examinations || app.active_assessment.is_none() {
+                    app.workspace_selected = selected;
+                }
+                return;
+            }
             if app.screen == Screen::Tutor
                 && interaction::contains(app.tutor_conversation_rect, column, row)
             {
@@ -932,6 +1045,13 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 app.help_open = false;
                 return;
             }
+            if app.screen == Screen::Settings
+                && interaction::contains(app.settings_list_rect, column, row)
+            {
+                app.settings_selected =
+                    row.saturating_sub(app.settings_list_rect.y).min(4) as usize;
+                return;
+            }
             if app.sidebar_rect.width > 0 && interaction::contains(app.sidebar_rect, column, row) {
                 let item = row.saturating_sub(app.sidebar_rect.y + 2) as usize;
                 let screens = [
@@ -945,21 +1065,70 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                     Screen::Help,
                 ];
                 if let Some(screen) = screens.get(item).copied() {
+                    let return_screen = app.screen;
                     app.screen = screen;
                     if screen == Screen::Search {
-                        app.search_return_screen = Screen::Dashboard;
+                        app.search_return_screen = return_screen;
                         app.search_open = true;
                         app.search.clear();
                     }
                     return;
                 }
             }
-            if app.screen == Screen::Providers && !app.provider_form_open {
-                provider_click(app, column, row);
+            if app.screen == Screen::Providers
+                && !app.provider_form_open
+                && interaction::contains(app.provider_list_rect, column, row)
+            {
+                provider_click(app, row);
             }
         }
         _ => {}
     }
+}
+
+fn move_workspace_selection(app: &mut App, delta: isize) {
+    let count = match app.screen {
+        Screen::Notes => app
+            .database
+            .notes()
+            .list_recent(500)
+            .map(|items| items.len()),
+        Screen::Reviews => app.database.reviews().due(500).map(|items| items.len()),
+        Screen::Search => app
+            .database
+            .search()
+            .search(&app.search, 100)
+            .map(|items| items.len()),
+        Screen::Examinations => app
+            .database
+            .assessments()
+            .list_recent(100)
+            .map(|items| items.len()),
+        _ => return,
+    };
+    match count {
+        Ok(_) if delta < 0 => {
+            app.workspace_selected = app.workspace_selected.saturating_sub(1);
+        }
+        Ok(count) => {
+            app.workspace_selected = app
+                .workspace_selected
+                .saturating_add(1)
+                .min(count.saturating_sub(1));
+        }
+        Err(error) => app.message = format!("Could not load list for selection: {error}"),
+    }
+}
+
+fn move_help_selection(app: &mut App, delta: isize) {
+    let count = crate::help::search(&app.help_search).len();
+    app.help_selected = if delta < 0 {
+        app.help_selected.saturating_sub(1)
+    } else {
+        app.help_selected
+            .saturating_add(1)
+            .min(count.saturating_sub(1))
+    };
 }
 
 fn move_catalog_selection(app: &mut App, delta: isize) {
@@ -1471,8 +1640,8 @@ fn handle_assessment_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) 
                     .map_err(io::Error::other)?;
                 app.message = if result.pending_manual_review {
                     format!(
-                        "Submitted: {} / {} points; manual review required for subjective items.",
-                        result.score, result.max_score
+                        "Submitted: {} / {} points. Subjective answers are pending; manual-review UI is unavailable.",
+                        result.score, result.max_score,
                     )
                 } else {
                     format!("Submitted: {} / {} points.", result.score, result.max_score)
@@ -1630,11 +1799,11 @@ fn new_academic_id(prefix: &str) -> String {
     format!("{prefix}-{}-{timestamp}-{sequence}", std::process::id())
 }
 
-fn provider_click(app: &mut App, _column: u16, row: u16) {
+fn provider_click(app: &mut App, row: u16) {
     if app.provider_store.providers.is_empty() {
         return;
     }
-    let index = row.saturating_sub(5) as usize;
+    let index = row.saturating_sub(app.provider_list_rect.y) as usize / 2;
     if index < app.provider_store.providers.len() {
         app.provider_selected = index;
         app.provider_status = "Provider selected".into();
@@ -1642,6 +1811,9 @@ fn provider_click(app: &mut App, _column: u16, row: u16) {
 }
 
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Result<bool> {
+    if modifiers.contains(KeyModifiers::CONTROL) && matches!(code, KeyCode::Char('c' | 'q')) {
+        return Ok(true);
+    }
     if let Some(note_id) = app.pending_note_delete.take() {
         match code {
             KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -2050,17 +2222,27 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     }
                 }
             }
-            KeyCode::Char(c) => {
+            KeyCode::Char('t' | 'T') if app.provider_field == 1 => {
+                if let Some(p) = app.provider_form.as_mut() {
+                    p.kind = if p.kind == crate::ai::providers::ProviderKind::Local {
+                        crate::ai::providers::ProviderKind::Remote
+                    } else {
+                        crate::ai::providers::ProviderKind::Local
+                    };
+                }
+            }
+            KeyCode::Char(' ') if app.provider_field == 10 => {
+                if let Some(p) = app.provider_form.as_mut() {
+                    p.enabled = !p.enabled;
+                }
+            }
+            KeyCode::Char(c)
+                if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if let Some(p) = app.provider_form.as_mut() {
                     match app.provider_field {
                         0 => p.name.push(c),
-                        1 => {
-                            p.kind = if p.kind == crate::ai::providers::ProviderKind::Local {
-                                crate::ai::providers::ProviderKind::Remote
-                            } else {
-                                crate::ai::providers::ProviderKind::Local
-                            }
-                        }
+                        1 => {}
                         2 => p.base_url.push(c),
                         3 => app.provider_api_key.push(c),
                         4 => p.model.push(c),
@@ -2096,7 +2278,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                                 .saturating_mul(10)
                                 .saturating_add(c.to_digit(10).unwrap().into())
                         }
-                        10 => p.enabled = !p.enabled,
+                        10 => {}
                         11 => app.provider_header_input.push(c),
                         _ => {}
                     }
@@ -2113,6 +2295,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                         })
                         .filter(|(n, _)| !n.is_empty())
                         .collect();
+                    if !app.provider_api_key.is_empty() {
+                        p.api_key_stored = true;
+                    }
                     match crate::ai::providers::validate(&p) {
                         Ok(()) => {
                             if !app.provider_api_key.is_empty()
@@ -2122,6 +2307,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                                 app.provider_status = format!("API key storage failed: {e}");
                                 return Ok(false);
                             }
+                            let previous_store = app.provider_store.clone();
                             let replacing = app
                                 .provider_store
                                 .providers
@@ -2133,12 +2319,17 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                                 app.provider_store.providers.push(p.clone());
                             }
                             app.provider_status = match app.provider_store.save() {
-                                Ok(()) => "Provider saved".into(),
-                                Err(e) => format!("Save failed: {e}"),
+                                Ok(()) => {
+                                    app.provider_form_open = false;
+                                    app.provider_form = None;
+                                    app.provider_api_key.clear();
+                                    "Provider saved".into()
+                                }
+                                Err(e) => {
+                                    app.provider_store = previous_store;
+                                    format!("Save failed; changes were not applied: {e}")
+                                }
                             };
-                            app.provider_form_open = false;
-                            app.provider_form = None;
-                            app.provider_api_key.clear();
                         }
                         Err(e) => app.provider_status = format!("Validation: {e}"),
                     }
@@ -2161,10 +2352,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             app.help_search.pop();
         }
         if code == KeyCode::Down {
-            app.help_selected = app.help_selected.saturating_add(1);
+            move_help_selection(app, 1);
         }
         if code == KeyCode::Up {
-            app.help_selected = app.help_selected.saturating_sub(1);
+            move_help_selection(app, -1);
         }
         if code == KeyCode::PageDown {
             app.help_scroll = app.help_scroll.saturating_add(5);
@@ -2204,12 +2395,25 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             return Ok(false);
         }
     }
-    if app.screen == Screen::Providers {
+    if app.screen == Screen::Providers && app.provider_load_error.is_some() {
+        if code == KeyCode::Esc {
+            app.screen = app.provider_return_screen;
+        } else {
+            app.provider_status = app.provider_load_error.clone().unwrap_or_default();
+        }
+        return Ok(false);
+    }
+    if app.screen == Screen::Providers && !app.provider_form_open {
         match code {
+            KeyCode::Esc if app.provider_action_pending.take().is_some() => {
+                app.provider_status = "Delete cancelled".into();
+            }
+            KeyCode::Esc => app.screen = app.provider_return_screen,
             KeyCode::Char('a') => {
                 let p = ProviderConfig {
-                    id: format!("provider-{}", app.provider_store.providers.len() + 1),
+                    id: new_academic_id("provider"),
                     model: "local-model".into(),
+                    is_default: app.provider_store.providers.is_empty(),
                     ..ProviderConfig::default()
                 };
                 app.provider_form = Some(p);
@@ -2246,13 +2450,19 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     .get(app.provider_selected)
                     .cloned()
                 {
+                    let previous_store = app.provider_store.clone();
                     let mut duplicate = p;
-                    duplicate.id = format!("provider-{}", app.provider_store.providers.len() + 1);
+                    duplicate.id = new_academic_id("provider");
                     duplicate.name.push_str(" (copy)");
                     duplicate.is_default = false;
                     app.provider_store.providers.push(duplicate);
-                    let _ = app.provider_store.save();
-                    app.provider_status = "Provider duplicated".into();
+                    app.provider_status = match app.provider_store.save() {
+                        Ok(()) => "Provider duplicated".into(),
+                        Err(error) => {
+                            app.provider_store = previous_store;
+                            format!("Provider duplication failed: {error}")
+                        }
+                    };
                 }
             }
             KeyCode::Char('t') => {
@@ -2292,35 +2502,64 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                             ),
                         );
                         p.test_history.truncate(20);
-                        let _ = app.provider_store.save();
+                        if let Err(error) = app.provider_store.save() {
+                            app.provider_status = format!(
+                                "Connection tested, but result could not be saved: {error}"
+                            );
+                        }
                     }
                 }
             }
             KeyCode::Char('d') => {
-                let selected_id = app
+                let selected = app
                     .provider_store
                     .providers
                     .get(app.provider_selected)
-                    .map(|p| p.id.clone());
-                if let Some(id) = selected_id {
+                    .map(|p| (p.id.clone(), p.enabled));
+                if let Some((id, true)) = selected {
+                    let previous_store = app.provider_store.clone();
                     for q in &mut app.provider_store.providers {
                         q.is_default = q.id == id;
                     }
                     app.provider_store.active_provider = Some(id);
-                    app.provider_status = "Provider set as default".into();
-                    let _ = app.provider_store.save();
+                    app.provider_status = match app.provider_store.save() {
+                        Ok(()) => "Provider set as default".into(),
+                        Err(error) => {
+                            app.provider_store = previous_store;
+                            format!("Could not set active provider: {error}")
+                        }
+                    };
+                } else if selected.is_some() {
+                    app.provider_status = "Enable this provider before making it active".into();
                 }
             }
             KeyCode::Char('i') => {
-                if let Some(p) = app.provider_store.providers.get_mut(app.provider_selected) {
-                    p.enabled = !p.enabled;
-                    app.provider_status = if p.enabled {
-                        "Provider enabled".into()
-                    } else {
-                        "Provider disabled".into()
-                    };
-                    let _ = app.provider_store.save();
+                let Some((id, enabled, is_default)) = app
+                    .provider_store
+                    .providers
+                    .get(app.provider_selected)
+                    .map(|provider| (provider.id.clone(), provider.enabled, provider.is_default))
+                else {
+                    return Ok(false);
+                };
+                if enabled
+                    && (app.provider_store.active_provider.as_deref() == Some(id.as_str())
+                        || (app.provider_store.active_provider.is_none() && is_default))
+                {
+                    app.provider_status =
+                        "Select another active provider before disabling this one".into();
+                    return Ok(false);
                 }
+                let previous_store = app.provider_store.clone();
+                app.provider_store.providers[app.provider_selected].enabled = !enabled;
+                app.provider_status = match app.provider_store.save() {
+                    Ok(()) if !enabled => "Provider enabled".into(),
+                    Ok(()) => "Provider disabled".into(),
+                    Err(error) => {
+                        app.provider_store = previous_store;
+                        format!("Provider update failed: {error}")
+                    }
+                };
             }
             KeyCode::Char('r') => {
                 if let Some(p) = app
@@ -2333,7 +2572,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     app.provider_status = "Confirm delete with Y / cancel with N".into();
                 }
             }
-            KeyCode::Char('y') => {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
                 if let Some(p) = app.provider_action_pending.clone()
                     && let Some(i) = app
                         .provider_store
@@ -2341,15 +2580,50 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                         .iter()
                         .position(|q| q.id == p.id)
                 {
-                    let _ = crate::ai::secrets::delete_api_key(&p.id);
+                    let previous_store = app.provider_store.clone();
                     app.provider_store.providers.remove(i);
-                    app.provider_selected = app.provider_selected.saturating_sub(1);
-                    let _ = app.provider_store.save();
-                    app.provider_action_pending = None;
-                    app.provider_status = "Provider removed".into();
+                    if app.provider_store.active_provider.as_deref() == Some(p.id.as_str()) {
+                        app.provider_store.active_provider = None;
+                    }
+                    if p.is_default {
+                        let next_default = app
+                            .provider_store
+                            .providers
+                            .iter()
+                            .find(|provider| provider.enabled)
+                            .map(|provider| provider.id.clone());
+                        for provider in &mut app.provider_store.providers {
+                            provider.is_default = Some(provider.id.clone()) == next_default;
+                        }
+                        app.provider_store.active_provider = next_default;
+                    }
+                    match app.provider_store.save() {
+                        Ok(()) => {
+                            app.provider_selected = app
+                                .provider_selected
+                                .min(app.provider_store.providers.len().saturating_sub(1));
+                            app.provider_action_pending = None;
+                            app.provider_status = if p.api_key_stored {
+                                match crate::ai::secrets::delete_api_key(&p.id) {
+                                    Ok(()) => "Provider removed".into(),
+                                    Err(error) => format!(
+                                        "Provider removed, but its saved API key could not be removed: {error}"
+                                    ),
+                                }
+                            } else {
+                                "Provider removed".into()
+                            };
+                        }
+                        Err(error) => {
+                            app.provider_store = previous_store;
+                            app.provider_status = format!(
+                                "Provider removal failed; configuration unchanged: {error}"
+                            );
+                        }
+                    }
                 }
             }
-            KeyCode::Char('n') => {
+            KeyCode::Char('n') | KeyCode::Char('N') => {
                 app.provider_action_pending = None;
                 app.provider_status = "Delete cancelled".into();
             }
@@ -2364,6 +2638,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         return Ok(false);
     }
     if app.screen == Screen::Settings {
+        if let Some(error) = &app.settings_load_error {
+            if code == KeyCode::Esc {
+                app.screen = Screen::Dashboard;
+            } else {
+                app.message = format!("{error}. Existing settings are protected from overwrite.");
+            }
+            return Ok(false);
+        }
         if app.settings_name_editing {
             match code {
                 KeyCode::Esc => {
@@ -2395,17 +2677,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Down => app.settings_selected = app.settings_selected.saturating_add(1).min(4),
             KeyCode::Up => app.settings_selected = app.settings_selected.saturating_sub(1),
             KeyCode::Enter if app.settings_selected == 2 => {
+                app.provider_return_screen = Screen::Settings;
                 app.screen = Screen::Providers;
                 app.provider_status = "AI provider and model settings".into();
             }
             KeyCode::Enter if app.settings_selected == 4 => app.screen = Screen::Help,
+            KeyCode::Esc => app.screen = Screen::Dashboard,
             KeyCode::Char('a') if app.settings_selected == 1 => {
-                app.settings.theme = if app.settings.theme == "Fanger Dark" {
-                    "Fanger Light".into()
-                } else {
-                    "Fanger Dark".into()
-                };
-                app.message = "Theme changed; press S to save".into();
+                app.message = "Theme switching is not available in this build".into();
             }
             KeyCode::Char('t') => {
                 if app.settings_selected == 4 {
@@ -2414,7 +2693,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     app.message = if app.settings_selected == 2 {
                         "Press Enter to open AI & Models".into()
                     } else {
-                        "This setting is managed elsewhere".into()
+                        "No toggle is available for this settings category".into()
                     };
                 } else {
                     app.message = "Setting changed; press S to save".into();
@@ -2422,11 +2701,11 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             }
             KeyCode::Char('m') if app.settings_selected == 1 => {
                 app.settings.mouse_enabled = !app.settings.mouse_enabled;
-                app.message = "Mouse support changed; restart to apply".into();
+                app.message = "Mouse support changed; press S to save".into();
             }
             KeyCode::Char('b') if app.settings_selected == 1 => {
                 app.settings.bracketed_paste = !app.settings.bracketed_paste;
-                app.message = "Bracketed paste changed; restart to apply".into();
+                app.message = "Bracketed paste changed; press S to save".into();
             }
             KeyCode::Char('n') if app.settings_selected == 0 => {
                 app.settings_name_backup = app.settings.user_name.clone();
@@ -2443,6 +2722,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         return Ok(false);
     }
     if app.screen == Screen::Tutor {
+        if let Some(error) = &app.conversation_load_error {
+            if code == KeyCode::Esc {
+                app.screen = Screen::Dashboard;
+            } else {
+                app.chat_status = format!("{error}. History is protected from being overwritten.");
+            }
+            return Ok(false);
+        }
         if app.conversation_search_active {
             match code {
                 KeyCode::Esc => {
@@ -2465,19 +2752,33 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     app.rename_input.clear();
                 }
                 KeyCode::Enter => {
-                    if let Some(c) = app
+                    if app.rename_input.trim().is_empty() {
+                        app.chat_status = "Conversation title cannot be empty".into();
+                        return Ok(false);
+                    }
+                    let previous_store = app.conversation_store.clone();
+                    if let Some(conversation) = app
                         .conversation_store
                         .conversations
                         .get_mut(app.conversation_selected)
-                        && !app.rename_input.trim().is_empty()
                     {
-                        c.title = app.rename_input.trim().to_string();
-                        c.updated_at = chrono::Utc::now().timestamp();
-                        let _ = app.conversation_store.save();
+                        conversation.title = app.rename_input.trim().to_string();
+                        conversation.updated_at = chrono::Utc::now().timestamp();
+                        match app.conversation_store.save() {
+                            Ok(()) => {
+                                app.rename_dialog = false;
+                                app.rename_input.clear();
+                                app.chat_status = "Conversation renamed".into();
+                            }
+                            Err(error) => {
+                                app.conversation_store = previous_store;
+                                app.chat_status = format!("Rename failed: {error}");
+                            }
+                        }
+                    } else {
+                        app.rename_dialog = false;
+                        app.chat_status = "Conversation no longer exists".into();
                     }
-                    app.rename_dialog = false;
-                    app.rename_input.clear();
-                    app.chat_status = "Conversation renamed".into();
                 }
                 KeyCode::Backspace => {
                     app.rename_input.pop();
@@ -2489,7 +2790,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         }
         if app.delete_dialog {
             match code {
-                KeyCode::Char('y') => {
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
                     if app.active_chat_conversation_id.as_deref()
                         == app
                             .conversation_store
@@ -2503,16 +2804,25 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                         return Ok(false);
                     }
                     if app.conversation_selected < app.conversation_store.conversations.len() {
+                        let previous_store = app.conversation_store.clone();
+                        let previous_selection = app.conversation_selected;
                         app.conversation_store
                             .conversations
                             .remove(app.conversation_selected);
-                        app.conversation_selected = app.conversation_selected.saturating_sub(1);
-                        let _ = app.conversation_store.save();
+                        app.conversation_selected = app
+                            .conversation_selected
+                            .min(app.conversation_store.conversations.len().saturating_sub(1));
+                        if let Err(error) = app.conversation_store.save() {
+                            app.conversation_store = previous_store;
+                            app.conversation_selected = previous_selection;
+                            app.chat_status = format!("Conversation deletion failed: {error}");
+                            return Ok(false);
+                        }
                     }
                     app.delete_dialog = false;
                     app.chat_status = "Conversation deleted".into();
                 }
-                KeyCode::Char('n') | KeyCode::Esc => {
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     app.delete_dialog = false;
                     app.chat_status = "Delete cancelled".into();
                 }
@@ -2521,6 +2831,16 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             return Ok(false);
         }
         match code {
+            KeyCode::Char('k') | KeyCode::Char('p')
+                if modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                app.palette_open = true;
+                app.palette_input.clear();
+            }
+            KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
+                app.provider_return_screen = Screen::Tutor;
+                app.screen = Screen::Providers;
+            }
             KeyCode::Enter if modifiers.contains(KeyModifiers::SHIFT) => app.chat_input.push('\n'),
             KeyCode::Enter => send_chat(app),
             KeyCode::Backspace => {
@@ -2558,10 +2878,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                 }
             }
             KeyCode::Esc => {
-                if let Some(stop) = &app.chat_stop {
-                    stop.store(true, Ordering::Relaxed);
+                if app.chat_generating {
+                    if let Some(stop) = &app.chat_stop {
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                    app.chat_status = "Stop requested".into();
+                } else {
+                    app.screen = Screen::Dashboard;
                 }
-                app.chat_status = "Stop requested".into();
             }
             _ => {}
         }
@@ -2596,11 +2920,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Char('n') if modifiers.contains(KeyModifiers::ALT) => {
                 app.chat_input.clear();
                 let now = chrono::Utc::now().timestamp();
+                let previous_store = app.conversation_store.clone();
                 app.conversation_store.conversations.push(Conversation {
-                    id: format!(
-                        "conversation-{}",
-                        app.conversation_store.conversations.len() + 1
-                    ),
+                    id: new_academic_id("conversation"),
                     title: "New conversation".into(),
                     created_at: now,
                     updated_at: now,
@@ -2609,8 +2931,15 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     messages: Vec::new(),
                 });
                 app.conversation_selected = app.conversation_store.conversations.len() - 1;
-                let _ = app.conversation_store.save();
-                app.chat_status = "New conversation".into();
+                app.chat_status = match app.conversation_store.save() {
+                    Ok(()) => "New conversation".into(),
+                    Err(error) => {
+                        app.conversation_store = previous_store;
+                        app.conversation_selected =
+                            app.conversation_store.conversations.len().saturating_sub(1);
+                        format!("Could not create conversation: {error}")
+                    }
+                };
                 return Ok(false);
             }
             KeyCode::Char('x') if modifiers.contains(KeyModifiers::ALT) => {
@@ -2626,14 +2955,20 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     app.chat_status = "Stop generation before clearing this conversation".into();
                     return Ok(false);
                 }
+                let previous_store = app.conversation_store.clone();
                 if let Some(conv) = app
                     .conversation_store
                     .conversations
                     .get_mut(app.conversation_selected)
                 {
                     conv.messages.clear();
-                    let _ = app.conversation_store.save();
-                    app.chat_status = "Conversation cleared".into();
+                    app.chat_status = match app.conversation_store.save() {
+                        Ok(()) => "Conversation cleared".into(),
+                        Err(error) => {
+                            app.conversation_store = previous_store;
+                            format!("Could not clear conversation: {error}")
+                        }
+                    };
                 }
                 return Ok(false);
             }
@@ -2927,7 +3262,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         KeyCode::Char('e') => app.screen = Screen::Examinations,
         KeyCode::Char('s') => app.screen = Screen::Statistics,
         KeyCode::Char('g') => app.screen = Screen::Settings,
-        KeyCode::Char('p') => app.screen = Screen::Providers,
+        KeyCode::Char('p') => {
+            app.provider_return_screen = app.screen;
+            app.screen = Screen::Providers;
+        }
         KeyCode::Esc => app.screen = Screen::Dashboard,
         KeyCode::Down => {
             if app.screen == Screen::Providers {
@@ -2936,14 +3274,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     .saturating_add(1)
                     .min(app.provider_store.providers.len().saturating_sub(1));
             } else if app.screen == Screen::Help {
-                app.help_selected = app.help_selected.saturating_add(1);
+                move_help_selection(app, 1);
             }
         }
         KeyCode::Up => {
             if app.screen == Screen::Providers {
                 app.provider_selected = app.provider_selected.saturating_sub(1);
             } else if app.screen == Screen::Help {
-                app.help_selected = app.help_selected.saturating_sub(1);
+                move_help_selection(app, -1);
             }
         }
         KeyCode::PageDown => {
@@ -2969,7 +3307,18 @@ fn execute_palette(app: &mut App) {
     } else if q.contains("academy") || q.contains("course") {
         app.screen = Screen::Academies;
     } else if q.contains("provider") || q.contains("model") {
+        app.provider_return_screen = app.screen;
         app.screen = Screen::Providers;
+    } else if q.contains("search") {
+        app.search_return_screen = app.screen;
+        app.screen = Screen::Search;
+        app.search_open = true;
+        app.search.clear();
+        app.workspace_selected = 0;
+    } else if q.contains("note") {
+        app.screen = Screen::Notes;
+    } else if q.contains("review") {
+        app.screen = Screen::Reviews;
     } else if q.contains("help") || q.contains("shortcut") {
         app.screen = Screen::Help;
     } else if q.contains("tutor") || q.contains("ai") {
@@ -3017,6 +3366,16 @@ fn render(frame: &mut Frame, app: &mut App) {
         app.academic_dialog_rect = render_section_editor(frame, form);
     } else if let Some(form) = &app.assessment_form {
         app.academic_dialog_rect = render_assessment_editor(frame, form);
+    } else if let Some(provider) = &app.provider_action_pending {
+        render_confirm_dialog(
+            frame,
+            "Delete AI Provider",
+            &format!(
+                "Remove {} from configuration? This also removes its saved key after settings are saved.",
+                provider.name
+            ),
+            "Y Delete · N / Esc Cancel",
+        );
     } else if app.pending_note_delete.is_some() {
         render_confirm_dialog(
             frame,
@@ -3337,9 +3696,9 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(30),
-            Constraint::Percentage(43),
-            Constraint::Percentage(27),
+            Constraint::Percentage(28),
+            Constraint::Percentage(32),
+            Constraint::Percentage(40),
         ])
         .split(area);
     frame.render_widget(
@@ -3366,44 +3725,58 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         cols[0],
     );
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("MON 07 DEC", theme::muted()),
-            Span::raw("  "),
-            Span::styled("SESSION 00:18", theme::accent()),
-        ])),
+        Paragraph::new(Span::styled(app.screen.title(), theme::accent())),
         cols[1],
     );
-    let ai = match app.ai_status {
-        AiStatus::Offline => ("AI OFFLINE", theme::MUTED),
-        AiStatus::Ready => ("AI READY", theme::GREEN),
-        AiStatus::Starting => ("AI STARTING", theme::AMBER),
-        AiStatus::Error => ("AI ERROR", theme::AMBER),
+    let active_provider = app
+        .provider_store
+        .active_provider
+        .as_deref()
+        .and_then(|id| {
+            app.provider_store
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+        })
+        .or_else(|| {
+            app.provider_store
+                .providers
+                .iter()
+                .find(|provider| provider.is_default)
+        });
+    let ai_status = match (app.ai_status, active_provider) {
+        (AiStatus::Starting, _) => ("AI GENERATING".to_string(), theme::AMBER),
+        (AiStatus::Error, _) => ("AI ERROR".to_string(), theme::AMBER),
+        (_, Some(provider)) => (
+            format!("AI {} · {}", provider.name, provider.model),
+            theme::GREEN,
+        ),
+        (_, None) => (
+            "AI NOT CONFIGURED · ALT+P SETTINGS".to_string(),
+            theme::MUTED,
+        ),
     };
     frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(
-                format!("● {} ({})", ai.0, app.ai_status.label()),
-                Style::default().fg(ai.1),
-            ),
-            Span::raw("  14:32 "),
-        ])),
+        Paragraph::new(Span::styled(ai_status.0, Style::default().fg(ai_status.1))),
         cols[2],
     );
 }
 
 fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = area.width;
+    let compact = app.settings.compact_layout;
     if width < 70 {
         app.sidebar_rect = Rect::new(0, 0, 0, 0);
         render_main(frame, area, app);
         return;
     }
-    let has_context = width >= 110;
+    let has_context = width >= 110 && !compact;
+    let sidebar_width = if compact { 20 } else { 24 };
     if has_context {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
-                Constraint::Length(24),
+                Constraint::Length(sidebar_width),
                 Constraint::Min(50),
                 Constraint::Length(28),
             ])
@@ -3415,7 +3788,10 @@ fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(24), Constraint::Min(46)])
+            .constraints([
+                Constraint::Length(sidebar_width),
+                Constraint::Min(if compact { 50 } else { 46 }),
+            ])
             .split(area);
         app.sidebar_rect = cols[0];
         render_sidebar(frame, cols[0], app);
@@ -3503,13 +3879,15 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
         Screen::Notes => {
             let notes = app.database.notes().list_recent(500);
             match notes {
-                Ok(notes) => screens::academic::render_notes(
-                    frame,
-                    area,
-                    &notes,
-                    app.workspace_selected,
-                    &app.message,
-                ),
+                Ok(notes) => {
+                    app.workspace_list_rect = screens::academic::render_notes(
+                        frame,
+                        area,
+                        &notes,
+                        app.workspace_selected,
+                        &app.message,
+                    );
+                }
                 Err(error) => {
                     render_catalog_error(frame, area, &format!("Notes load failed: {error}"))
                 }
@@ -3518,13 +3896,15 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
         Screen::Reviews => {
             let reviews = app.database.reviews().due(500);
             match reviews {
-                Ok(reviews) => screens::academic::render_reviews(
-                    frame,
-                    area,
-                    &reviews,
-                    app.workspace_selected,
-                    &app.message,
-                ),
+                Ok(reviews) => {
+                    app.workspace_list_rect = screens::academic::render_reviews(
+                        frame,
+                        area,
+                        &reviews,
+                        app.workspace_selected,
+                        &app.message,
+                    );
+                }
                 Err(error) => {
                     render_catalog_error(frame, area, &format!("Review load failed: {error}"))
                 }
@@ -3533,14 +3913,16 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
         Screen::Search => {
             let results = app.database.search().search(&app.search, 100);
             match results {
-                Ok(results) => screens::academic::render_search(
-                    frame,
-                    area,
-                    &app.search,
-                    &results,
-                    app.workspace_selected,
-                    &app.message,
-                ),
+                Ok(results) => {
+                    app.workspace_list_rect = screens::academic::render_search(
+                        frame,
+                        area,
+                        &app.search,
+                        &results,
+                        app.workspace_selected,
+                        &app.message,
+                    );
+                }
                 Err(error) => render_catalog_error(frame, area, &format!("Search failed: {error}")),
             }
         }
@@ -3558,7 +3940,7 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
                                 questions.get(app.assessment_question_selected).cloned()
                             })
                     });
-                    screens::academic::render_assessments(
+                    app.workspace_list_rect = screens::academic::render_assessments(
                         frame,
                         area,
                         screens::academic::AssessmentView {
@@ -3576,24 +3958,34 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 }
             }
         }
-        Screen::Providers => screens::provider_manager::render(
-            frame,
-            area,
-            &app.provider_store,
-            app.provider_selected,
-            &app.provider_status,
-        ),
+        Screen::Providers => {
+            app.provider_list_rect = screens::provider_manager::render(
+                frame,
+                area,
+                &app.provider_store,
+                app.provider_selected,
+                &app.provider_status,
+            );
+        }
         Screen::Tutor => {
-            let tutor_columns = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
-                .split(area);
+            let tutor_columns = if area.width < 90 {
+                Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(5), Constraint::Min(8)])
+                    .split(area)
+            } else {
+                Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(24), Constraint::Percentage(76)])
+                    .split(area)
+            };
             app.tutor_conversation_rect = Rect::new(
                 tutor_columns[0].x.saturating_add(1),
                 tutor_columns[0].y.saturating_add(1),
                 tutor_columns[0].width.saturating_sub(2),
                 tutor_columns[0].height.saturating_sub(2),
             );
+            let provider_summary = active_provider_summary(&app.provider_store);
             let messages = app
                 .conversation_store
                 .conversations
@@ -3611,10 +4003,11 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 messages,
                 &app.conversation_search,
                 app.chat_scroll,
+                &provider_summary,
             );
         }
         Screen::Settings => {
-            screens::settings::render(
+            app.settings_list_rect = screens::settings::render(
                 frame,
                 area,
                 &app.settings,
@@ -3622,13 +4015,15 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
                 app.settings_selected,
             )
         }
-        Screen::Help => screens::help_center::render(
-            frame,
-            area,
-            &app.help_search,
-            app.help_selected,
-            app.help_scroll,
-        ),
+        Screen::Help => {
+            app.workspace_list_rect = screens::help_center::render(
+                frame,
+                area,
+                &app.help_search,
+                app.help_selected,
+                app.help_scroll,
+            );
+        }
         _ => render_generic(frame, area, app.screen, app.message.as_str()),
     }
 }
@@ -3714,16 +4109,16 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
             Line::from("The requested lesson could not be loaded."),
         ],
         Screen::Tutor => vec![
-            Line::from(Span::styled("AI TUTOR", theme::title())),
+            Line::from(Span::styled("AI ASSISTANT", theme::title())),
             Line::from(""),
-            Line::from("● Local runtime offline"),
-            Line::from("Configure llama.cpp-compatible endpoint in Settings."),
+            Line::from("AI chat is available from the Tutor screen."),
+            Line::from("Configure a provider under Settings → AI & Models."),
         ],
         Screen::Labs => vec![
-            Line::from(Span::styled("INTERACTIVE LABS", theme::title())),
+            Line::from(Span::styled("LABS UNAVAILABLE", theme::title())),
             Line::from(""),
-            Line::from("Rust ownership sandbox  •  isolated workspace"),
-            Line::from("Linux command experiments  •  confirmation required"),
+            Line::from("Interactive labs are not implemented yet."),
+            Line::from("No code or shell commands are executed on this screen."),
         ],
         Screen::Examinations => vec![
             Line::from(Span::styled("EXAMINATION CENTER", theme::title())),
@@ -3766,9 +4161,11 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("Ctrl+K", theme::accent()),
-            Span::raw(" Commands  "),
+            Span::raw(" Menu  "),
             Span::styled("?", theme::accent()),
-            Span::raw(" Help"),
+            Span::raw(" Help  "),
+            Span::styled(app.screen.shortcut(), theme::accent()),
+            Span::raw(" Go"),
         ]))
         .style(theme::muted()),
         cols[2],
@@ -3880,15 +4277,172 @@ mod audit_tests {
     }
 
     #[test]
+    fn ai_request_uses_configured_history_limit_and_skips_empty_stream_placeholder() {
+        let messages = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "old question".into(),
+                status: MessageStatus::Complete,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "old answer".into(),
+                status: MessageStatus::Complete,
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "new question".into(),
+                status: MessageStatus::Complete,
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                status: MessageStatus::Streaming,
+            },
+        ];
+        let request = conversation_messages_for_request(&messages, 2);
+        assert_eq!(request.len(), 2);
+        assert_eq!(request[0].content, "old answer");
+        assert_eq!(request[1].content, "new question");
+    }
+
+    #[test]
     fn settings_toggle_updates_supported_values() {
         let mut settings = crate::settings::Settings::default();
-        assert!(toggle_setting(&mut settings, 0));
-        assert!(!settings.notifications);
+        assert!(!toggle_setting(&mut settings, 0));
+        assert!(settings.notifications);
+        assert!(toggle_setting(&mut settings, 1));
+        assert!(settings.compact_layout);
         assert!(toggle_setting(&mut settings, 3));
-        assert!(!settings.mouse_enabled);
-        assert!(toggle_setting(&mut settings, 8));
-        assert!(settings.ai_startup_status);
+        assert_eq!(settings.max_history, 200);
         assert!(!toggle_setting(&mut settings, 4));
+    }
+
+    #[test]
+    fn main_navigation_and_back_routes_are_reachable() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        assert!(!handle_key(&mut app, KeyCode::Char('t'), KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Tutor);
+        assert!(!handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Dashboard);
+
+        assert!(!handle_key(&mut app, KeyCode::Char('g'), KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Settings);
+        app.settings_selected = 2;
+        assert!(!handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Providers);
+        assert!(!handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Settings);
+    }
+
+    #[test]
+    fn provider_editor_receives_text_instead_of_provider_shortcuts() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_store = ProviderStore::default();
+        app.provider_load_error = None;
+        app.screen = Screen::Providers;
+
+        assert!(!handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE).unwrap());
+        assert!(app.provider_form_open);
+        assert_eq!(app.provider_form.as_ref().unwrap().name, "Local llama.cpp");
+        assert!(!handle_key(&mut app, KeyCode::Char('x'), KeyModifiers::NONE).unwrap());
+        assert!(app.provider_form_open);
+        assert_eq!(app.provider_form.as_ref().unwrap().name, "Local llama.cppx");
+        assert!(!handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE).unwrap());
+        assert!(!app.provider_form_open);
+    }
+
+    #[test]
+    fn provider_delete_confirmation_cancels_without_mutating_configuration() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        let provider = ProviderConfig::default();
+        app.provider_store = ProviderStore {
+            providers: vec![provider.clone()],
+            active_provider: Some(provider.id.clone()),
+        };
+        app.provider_load_error = None;
+        app.screen = Screen::Providers;
+        app.provider_action_pending = Some(provider);
+
+        assert!(!handle_key(&mut app, KeyCode::Char('n'), KeyModifiers::NONE).unwrap());
+
+        assert!(app.provider_action_pending.is_none());
+        assert_eq!(app.provider_store.providers.len(), 1);
+        assert_eq!(
+            app.provider_store.active_provider.as_deref(),
+            Some("provider-1")
+        );
+    }
+
+    #[test]
+    fn sidebar_mouse_navigation_opens_ai_assistant_and_search() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.sidebar_rect = Rect::new(0, 0, 24, 20);
+
+        handle_mouse(
+            &mut app,
+            4,
+            5,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        );
+        assert_eq!(app.screen, Screen::Tutor);
+        handle_mouse(
+            &mut app,
+            4,
+            6,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        );
+        assert_eq!(app.screen, Screen::Search);
+        assert!(app.search_open);
+        assert_eq!(app.search_return_screen, Screen::Tutor);
+        assert!(!handle_key(&mut app, KeyCode::Esc, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.screen, Screen::Tutor);
+    }
+
+    #[test]
+    fn primary_screens_render_at_compact_normal_and_wide_terminal_sizes() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        for (width, height) in [(56, 14), (80, 24), (120, 40)] {
+            let backend = ratatui::backend::TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            for screen in [
+                Screen::Dashboard,
+                Screen::Academies,
+                Screen::ContinueLearning,
+                Screen::Tutor,
+                Screen::Search,
+                Screen::Notes,
+                Screen::Reviews,
+                Screen::Examinations,
+                Screen::Settings,
+                Screen::Providers,
+                Screen::Help,
+                Screen::Labs,
+                Screen::Statistics,
+            ] {
+                app.screen = screen;
+                terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn tutor_without_provider_reports_a_setup_path_without_starting_network_work() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_store = ProviderStore::default();
+        app.chat_input = "Explain ownership".into();
+
+        send_chat(&mut app);
+
+        assert!(!app.chat_generating);
+        assert!(app.chat_status.contains("No AI provider configured"));
+        assert!(app.chat_status.contains("AI & Models"));
     }
 
     #[test]
@@ -4064,6 +4618,10 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
     lines.push(Line::from(vec![
         Span::styled("Tab", theme::accent()),
         Span::raw(" fields  "),
+        Span::styled("T", theme::accent()),
+        Span::raw(" type  "),
+        Span::styled("Space", theme::accent()),
+        Span::raw(" enabled  "),
         Span::styled("Enter", theme::accent()),
         Span::raw(" save  "),
         Span::styled("Esc", theme::accent()),
