@@ -1,0 +1,53 @@
+"""Shared command metadata and fuzzy lookup."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from typing import Callable
+
+
+@dataclass(frozen=True)
+class Command:
+    """A command exposed through the palette and slash interface."""
+
+    id: str
+    title_key: str
+    category_key: str
+    keybinding: str
+    slash: str
+    handler: str
+
+
+COMMANDS = (
+    Command("new", "palette.new", "palette.category.session", "ctrl+n", "/new", "new_session"),
+    Command("sessions", "palette.sessions", "palette.category.session", "", "/sessions", "switch_session"),
+    Command("rename", "palette.rename", "palette.category.session", "", "", "rename_session"),
+    Command("delete", "palette.delete", "palette.category.session", "", "", "delete_session"),
+    Command("model", "palette.model", "palette.category.settings", "", "/models", "switch_model"),
+    Command("theme", "palette.theme", "palette.category.settings", "", "/theme", "switch_theme"),
+    Command("language", "palette.language", "palette.category.settings", "", "/lang", "switch_language"),
+    Command("sidebar", "palette.sidebar", "palette.category.view", "ctrl+b", "", "toggle_sidebar"),
+    Command("tree", "palette.tree", "palette.category.view", "ctrl+t", "", "toggle_tree"),
+    Command("edit-file", "file.edit", "palette.category.project", "", "", "edit_file"),
+    Command("mode", "palette.mode", "palette.category.settings", "tab", "/mode", "toggle_mode"),
+    Command("undo", "palette.undo", "palette.category.project", "", "/undo", "undo"),
+    Command("share", "palette.share", "palette.category.project", "", "/share", "share"),
+    Command("init", "palette.init", "palette.category.project", "", "/init", "init"),
+    Command("help", "palette.help", "palette.category.app", "", "/help", "help"),
+    Command("quit", "palette.quit", "palette.category.app", "ctrl+c", "/exit", "quit"),
+)
+
+
+def fuzzy_search(query: str, candidates: tuple[str, ...] | list[str]) -> list[str]:
+    """Return candidate strings ranked by substring match and fuzzy similarity."""
+    needle = query.strip().casefold()
+    if not needle:
+        return list(candidates)
+    ranked = []
+    for candidate in candidates:
+        value = candidate.casefold()
+        score = 1.0 if needle in value else SequenceMatcher(None, needle, value).ratio()
+        if score >= 0.3:
+            ranked.append((score, candidate))
+    return [candidate for _, candidate in sorted(ranked, key=lambda pair: (-pair[0], pair[1]))]

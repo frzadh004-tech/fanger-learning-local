@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools==80.9.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fanger-coding-assistant"
+version = "0.1.0"
+description = "A terminal-native AI coding assistant with a permissioned local workspace"
+requires-python = ">=3.11"
+dependencies = [
+    "textual==8.2.8",
+    "httpx==0.29.0",
+]
+
+[project.scripts]
+fanger = "fanger.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["fanger*"]
+
+[tool.setuptools.package-data]
+fanger = ["i18n/*.json", "themes/builtin/*.toml", "*.tcss"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

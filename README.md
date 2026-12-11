@@ -157,4 +157,51 @@ Run database and application tests with:
 ```bash
 cargo test
 ```
+
+## Optional Python coding assistant
+
+This repository also contains an independent Python 3.11+ terminal coding
+assistant named `fanger`. It does not replace or migrate the Rust learning
+application; its sessions and configuration are stored separately. Without an
+API key it uses deterministic offline demo responses and does not change files.
+
+Install on Linux or in Termux:
+
+```sh
+pkg update
+pkg install python git
+python -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+python -m fanger
+```
+
+In Termux, install Termux:Style and choose a font with Persian glyphs for the
+best Persian display. Text rendering and bidirectional shaping depend on the
+terminal font and optional shaping packages. Configure an OpenAI-compatible
+endpoint in `~/.config/fanger/config.toml` and set the environment variable
+named by `provider.api_key_env` to leave demo mode. Project-local shell input
+(`! command`) requires an explicit one-time approval and is disabled in Plan
+mode. File operations are confined to the opened project root.
+
+Current scope: the connected provider streams chat responses, while project
+inspection is available through the file tree and explicit `@path` references.
+The model-driven function/tool-call loop and approval flow for AI-proposed edits
+are not wired yet; Build mode does not silently let the model modify files.
+The file editor is opt-in and its accepted saves can be undone. Slash commands
+are submitted with Enter (there is not yet a live slash autocomplete), and the
+theme command cycles or selects a named theme rather than previewing themes in
+a live palette.
+
+Useful Python assistant shortcuts: `Ctrl+P` opens commands, `Ctrl+N` starts a
+session, `Ctrl+B` toggles context, `Ctrl+T` toggles the file tree, `Tab` toggles
+Build/Plan, `Ctrl+J` inserts a newline, and `Esc` cancels generation. Slash
+commands include `/new`, `/sessions`, `/models`, `/theme`, `/lang`, `/mode`,
+`/undo`, `/share`, `/init`, `/help`, and `/exit`.
+
+Run Python tests with:
+
+```sh
+python -m pytest
+```
 # fanger-learning-local
