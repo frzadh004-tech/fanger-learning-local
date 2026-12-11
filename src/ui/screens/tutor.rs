@@ -20,10 +20,10 @@ pub fn render(
     scroll: u16,
     provider_summary: &str,
 ) {
-    let cols = if area.width < 90 {
+    let cols = if area.width < 90 || area.height < 20 {
         Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(5), Constraint::Min(8)])
+            .constraints([Constraint::Length(4), Constraint::Min(3)])
             .split(area)
     } else {
         Layout::default()
@@ -38,7 +38,7 @@ pub fn render(
             conversation_search
         })
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(cols[0]);
     frame.render_widget(left, cols[0]);
@@ -70,13 +70,20 @@ pub fn render(
     let right = Block::default()
         .title(" AI Tutor ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(cols[1]);
     frame.render_widget(right, cols[1]);
+    let compact = area.height < 14;
     let vertical = Layout::default()
         .direction(Direction::Vertical)
-        .constraints(if area.height < 20 {
+        .constraints(if compact {
+            [
+                Constraint::Length(1),
+                Constraint::Min(2),
+                Constraint::Length(3),
+            ]
+        } else if area.height < 20 {
             [
                 Constraint::Length(2),
                 Constraint::Min(1),
@@ -90,16 +97,21 @@ pub fn render(
             ]
         })
         .split(ri);
-    frame.render_widget(
-        Paragraph::new(vec![
+    let compact_input = vertical[2].height < 5;
+    let header_lines = if compact {
+        vec![Line::from(Span::styled(provider_summary, theme::accent()))]
+    } else {
+        vec![
             Line::from(Span::styled(provider_summary, theme::accent())),
             Line::from(Span::styled(status, theme::muted())),
             Line::from(
                 "[Alt+H] Hint  [Alt+S] Simpler  [Alt+E] Example  [Alt+X] Exercise  [Alt+Down] Next",
             ),
             Line::from("[Alt+F] Solution  [Alt+V] Review  [Alt+I] Retry evaluation"),
-        ])
-        .wrap(Wrap { trim: true }),
+        ]
+    };
+    frame.render_widget(
+        Paragraph::new(header_lines).wrap(Wrap { trim: true }),
         vertical[0],
     );
 
@@ -159,14 +171,23 @@ pub fn render(
     frame.render_widget(input_block, vertical[2]);
     let il = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(2), Constraint::Length(2)])
+        .constraints(if compact_input {
+            [Constraint::Min(1), Constraint::Length(1)]
+        } else {
+            [Constraint::Min(2), Constraint::Length(2)]
+        })
         .split(ii);
     frame.render_widget(
         Paragraph::new(format!("> {}", input)).wrap(Wrap { trim: false }),
         il[0],
     );
-    frame.render_widget(
-        Paragraph::new(vec![
+    let hints = if compact_input {
+        vec![Line::from(Span::styled(
+            "Enter Ask  Esc Stop  Alt+P Settings",
+            theme::accent(),
+        ))]
+    } else {
+        vec![
             Line::from(vec![
                 Span::styled("[Alt+Y] Copy", theme::accent()),
                 Span::raw("  •  "),
@@ -184,7 +205,7 @@ pub fn render(
                 ),
                 Span::raw("  [Esc] Stop / Back  [Alt+P] AI settings"),
             ]),
-        ]),
-        il[1],
-    );
+        ]
+    };
+    frame.render_widget(Paragraph::new(hints), il[1]);
 }

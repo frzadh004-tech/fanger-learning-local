@@ -44,6 +44,100 @@ use std::{
 
 static NEXT_ACADEMIC_UI_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[derive(Clone, Copy)]
+enum SidebarEntry {
+    Group(&'static str),
+    Screen { screen: Screen, label: &'static str },
+}
+
+fn sidebar_entries() -> &'static [SidebarEntry] {
+    use SidebarEntry::{Group, Screen as Item};
+
+    &[
+        Group("WORKSPACE"),
+        Item {
+            screen: Screen::Dashboard,
+            label: "Dashboard",
+        },
+        Item {
+            screen: Screen::Academies,
+            label: "Academies",
+        },
+        Group("LEARNING"),
+        Item {
+            screen: Screen::ContinueLearning,
+            label: "Continue Learning",
+        },
+        Item {
+            screen: Screen::LearningPlan,
+            label: "Course Planner",
+        },
+        Item {
+            screen: Screen::Tutor,
+            label: "AI Professor",
+        },
+        Group("STUDY TOOLS"),
+        Item {
+            screen: Screen::Examinations,
+            label: "Examinations",
+        },
+        Item {
+            screen: Screen::Reviews,
+            label: "Review Queue",
+        },
+        Item {
+            screen: Screen::Notes,
+            label: "Notes",
+        },
+        Item {
+            screen: Screen::Search,
+            label: "Knowledge Search",
+        },
+        Item {
+            screen: Screen::Statistics,
+            label: "Statistics",
+        },
+        Group("PREFERENCES"),
+        Item {
+            screen: Screen::Providers,
+            label: "AI Providers",
+        },
+        Item {
+            screen: Screen::Settings,
+            label: "Settings",
+        },
+        Item {
+            screen: Screen::Help,
+            label: "Help & Shortcuts",
+        },
+    ]
+}
+
+const MOBILE_NAV: [(Option<Screen>, &str); 6] = [
+    (Some(Screen::Dashboard), "D Home"),
+    (Some(Screen::Academies), "A Course"),
+    (Some(Screen::ContinueLearning), "C Learn"),
+    (Some(Screen::Tutor), "T AI"),
+    (Some(Screen::Search), "/ Search"),
+    (None, "... More"),
+];
+
+const PALETTE_COMMANDS: [&str; 13] = [
+    "Dashboard",
+    "My Academies",
+    "Continue Learning",
+    "Course Planner",
+    "AI Professor",
+    "Knowledge Search",
+    "Learning Notes",
+    "Review Queue",
+    "Examinations",
+    "Learning Statistics",
+    "AI Providers",
+    "Settings",
+    "Help & Shortcuts",
+];
+
 pub(crate) enum ChatEvent {
     Delta {
         conversation_id: String,
@@ -159,6 +253,7 @@ pub struct App {
     pub assessment_form_rect: Rect,
     pub search: String,
     pub palette_input: String,
+    palette_selected: usize,
     pub message: String,
     pub provider_store: ProviderStore,
     pub provider_load_error: Option<String>,
@@ -262,6 +357,7 @@ impl App {
             assessment_form_rect: Rect::new(0, 0, 0, 0),
             search: String::new(),
             palette_input: String::new(),
+            palette_selected: 0,
             message: settings_load_error
                 .clone()
                 .unwrap_or_else(|| "Ready".into()),
@@ -2222,7 +2318,13 @@ mod cancellation_tests {
 fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
     match kind {
         MouseEventKind::ScrollDown => {
-            if app.help_open || app.screen == Screen::Help {
+            if app.palette_open {
+                let count = filtered_palette_commands(&app.palette_input).len();
+                app.palette_selected = app
+                    .palette_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            } else if app.help_open || app.screen == Screen::Help {
                 if interaction::contains(app.workspace_list_rect, column, row) {
                     move_help_selection(app, 1);
                 } else {
@@ -2253,7 +2355,9 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
             }
         }
         MouseEventKind::ScrollUp => {
-            if app.help_open || app.screen == Screen::Help {
+            if app.palette_open {
+                app.palette_selected = app.palette_selected.saturating_sub(1);
+            } else if app.help_open || app.screen == Screen::Help {
                 if interaction::contains(app.workspace_list_rect, column, row) {
                     move_help_selection(app, -1);
                 } else {
@@ -2278,6 +2382,26 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
             }
         }
         MouseEventKind::Down(_) => {
+            if app.palette_open {
+                if interaction::contains(app.palette_rect, column, row) {
+                    let list_start = app.palette_rect.y.saturating_add(2);
+                    if row >= list_start {
+                        let visible_count = usize::from(app.palette_rect.height.saturating_sub(3));
+                        let (commands, offset) = visible_palette_commands(
+                            &app.palette_input,
+                            app.palette_selected,
+                            visible_count,
+                        );
+                        let selected =
+                            usize::from(row.saturating_sub(list_start)).saturating_add(offset);
+                        if let Some(command) = commands.get(selected) {
+                            app.palette_input = (*command).to_string();
+                            execute_palette(app);
+                        }
+                    }
+                }
+                return;
+            }
             if app.note_form.is_some()
                 && interaction::contains(app.academic_dialog_rect, column, row)
             {
@@ -2391,12 +2515,6 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 }
                 return;
             }
-            if app.palette_open {
-                if interaction::contains(app.palette_rect, column, row) {
-                    execute_palette(app);
-                }
-                return;
-            }
             if app.help_open && !interaction::contains(app.palette_rect, column, row) {
                 app.help_open = false;
                 return;
@@ -2409,19 +2527,28 @@ fn handle_mouse(app: &mut App, column: u16, row: u16, kind: MouseEventKind) {
                 return;
             }
             if app.sidebar_rect.width > 0 && interaction::contains(app.sidebar_rect, column, row) {
-                let item = row.saturating_sub(app.sidebar_rect.y + 2) as usize;
-                let screens = [
-                    Screen::Dashboard,
-                    Screen::Academies,
-                    Screen::LearningPlan,
-                    Screen::ContinueLearning,
-                    Screen::Tutor,
-                    Screen::Search,
-                    Screen::Statistics,
-                    Screen::Settings,
-                    Screen::Help,
-                ];
-                if let Some(screen) = screens.get(item).copied() {
+                if app.sidebar_rect.height == 1 {
+                    let position = usize::from(column.saturating_sub(app.sidebar_rect.x))
+                        .saturating_mul(MOBILE_NAV.len())
+                        / usize::from(app.sidebar_rect.width.max(1));
+                    if let Some((None, _)) = MOBILE_NAV.get(position) {
+                        open_palette(app);
+                        return;
+                    }
+                }
+                let screen = if app.sidebar_rect.height == 1 {
+                    let position = usize::from(column.saturating_sub(app.sidebar_rect.x))
+                        .saturating_mul(MOBILE_NAV.len())
+                        / usize::from(app.sidebar_rect.width.max(1));
+                    MOBILE_NAV.get(position).and_then(|(screen, _)| *screen)
+                } else {
+                    let item = row.saturating_sub(app.sidebar_rect.y) as usize;
+                    match sidebar_rows(app.sidebar_rect.height).get(item) {
+                        Some(SidebarEntry::Screen { screen, .. }) => Some(*screen),
+                        _ => None,
+                    }
+                };
+                if let Some(screen) = screen {
                     let return_screen = app.screen;
                     app.screen = screen;
                     if screen == Screen::Search {
@@ -4388,12 +4515,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         match code {
             KeyCode::Char('c') | KeyCode::Char('q') => return Ok(true),
             KeyCode::Char('k') => {
-                app.palette_open = true;
-                app.palette_input.clear();
+                open_palette(app);
             }
             KeyCode::Char('p') => {
-                app.palette_open = true;
-                app.palette_input.clear();
+                open_palette(app);
             }
             KeyCode::Char('f') => {
                 if app.screen == Screen::Tutor {
@@ -4598,11 +4723,33 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
     if app.palette_open {
         match code {
             KeyCode::Esc => app.palette_open = false,
-            KeyCode::Enter => execute_palette(app),
+            KeyCode::Enter => {
+                if let Some(command) = filtered_palette_commands(&app.palette_input)
+                    .get(app.palette_selected)
+                    .copied()
+                {
+                    app.palette_input = command.to_string();
+                }
+                execute_palette(app);
+            }
+            KeyCode::Up => {
+                app.palette_selected = app.palette_selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let count = filtered_palette_commands(&app.palette_input).len();
+                app.palette_selected = app
+                    .palette_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
             KeyCode::Backspace => {
                 app.palette_input.pop();
+                app.palette_selected = 0;
             }
-            KeyCode::Char(c) => app.palette_input.push(c),
+            KeyCode::Char(c) => {
+                app.palette_input.push(c);
+                app.palette_selected = 0;
+            }
             _ => {}
         }
         return Ok(false);
@@ -5132,8 +5279,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Char('k') | KeyCode::Char('p')
                 if modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                app.palette_open = true;
-                app.palette_input.clear();
+                open_palette(app);
             }
             KeyCode::Char('p') if modifiers.contains(KeyModifiers::ALT) => {
                 app.provider_return_screen = Screen::Tutor;
@@ -5700,6 +5846,42 @@ fn execute_palette(app: &mut App) {
     }
 }
 
+fn open_palette(app: &mut App) {
+    app.palette_open = true;
+    app.palette_input.clear();
+    app.palette_selected = 0;
+}
+
+fn filtered_palette_commands(query: &str) -> Vec<&'static str> {
+    let query = query.trim().to_lowercase();
+    PALETTE_COMMANDS
+        .iter()
+        .copied()
+        .filter(|command| command.to_lowercase().contains(&query))
+        .collect()
+}
+
+fn visible_palette_commands(
+    query: &str,
+    selected: usize,
+    visible_count: usize,
+) -> (Vec<&'static str>, usize) {
+    let commands = filtered_palette_commands(query);
+    if commands.is_empty() || visible_count == 0 {
+        return (Vec::new(), 0);
+    }
+    let selected = selected.min(commands.len() - 1);
+    let offset = selected.saturating_sub(visible_count.saturating_sub(1));
+    (
+        commands
+            .into_iter()
+            .skip(offset)
+            .take(visible_count)
+            .collect(),
+        offset,
+    )
+}
+
 fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let outer = Block::default().style(Style::default().bg(theme::palette().background));
@@ -5707,8 +5889,8 @@ fn render(frame: &mut Frame, app: &mut App) {
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Length(2),
+            Constraint::Min(1),
             Constraint::Length(1),
         ])
         .split(area);
@@ -5796,7 +5978,7 @@ fn render_note_editor(frame: &mut Frame, form: &NoteForm) -> Rect {
             " New Note "
         })
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -5841,7 +6023,7 @@ fn render_section_editor(frame: &mut Frame, form: &SectionForm) -> Rect {
             " Add Lesson Section "
         })
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -5878,7 +6060,7 @@ fn render_assessment_editor(frame: &mut Frame, form: &AssessmentForm) -> Rect {
     let block = Block::default()
         .title(" Create Lesson Quiz ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -5936,7 +6118,7 @@ fn render_search_dialog(frame: &mut Frame, app: &App) {
     let block = Block::default()
         .title(" Search local academic content ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -5975,7 +6157,7 @@ fn render_catalog_form(frame: &mut Frame, form: &crate::academies::CatalogForm) 
     let block = Block::default()
         .title(format!(" {} ", form.title()))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -6017,7 +6199,7 @@ fn render_text_dialog(frame: &mut Frame, title: &str, value: &str, hint: &str) {
     let block = Block::default()
         .title(format!(" {title} "))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -6042,7 +6224,7 @@ fn render_confirm_dialog(frame: &mut Frame, title: &str, text: &str, hint: &str)
     let block = Block::default()
         .title(format!(" {title} "))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -6057,12 +6239,12 @@ fn render_confirm_dialog(frame: &mut Frame, title: &str, text: &str, hint: &str)
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let compact = area.width < 80;
+    let compact = area.width < 76;
     let cols = if compact {
         Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(16), Constraint::Min(8)])
-            .split(area)
+            .split(Rect::new(area.x, area.y, area.width, 1))
     } else {
         Layout::default()
             .direction(Direction::Horizontal)
@@ -6071,18 +6253,16 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 Constraint::Percentage(32),
                 Constraint::Percentage(40),
             ])
-            .split(area)
+            .split(Rect::new(area.x, area.y, area.width, 1))
     };
     frame.render_widget(
-        Block::default()
-            .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(theme::palette().border)),
+        Block::default().style(Style::default().bg(theme::palette().surface)),
         area,
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(
-                "FANGER",
+                " FANGER",
                 Style::default()
                     .fg(theme::palette().accent)
                     .add_modifier(Modifier::BOLD),
@@ -6096,42 +6276,57 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         ])),
         cols[0],
     );
+    let page_label = format!(" › {}", app.screen.title());
     frame.render_widget(
-        Paragraph::new(Span::styled(app.screen.title(), theme::accent())),
+        Paragraph::new(Span::styled(page_label, theme::accent())),
         cols[1],
     );
-    let active_provider = app
-        .provider_store
-        .active_provider
-        .as_deref()
-        .and_then(|id| {
-            app.provider_store
-                .providers
-                .iter()
-                .find(|provider| provider.id == id)
-        })
-        .or_else(|| {
-            app.provider_store
-                .providers
-                .iter()
-                .find(|provider| provider.is_default)
-        });
-    let ai_status = match (app.ai_status, active_provider) {
-        (AiStatus::Starting, _) => ("AI GENERATING".to_string(), theme::palette().warning),
-        (AiStatus::Error, _) => ("AI ERROR".to_string(), theme::palette().warning),
-        (_, Some(provider)) => (
-            format!("AI {} · {}", provider.name, provider.model),
-            theme::palette().success,
-        ),
-        (_, None) => (
-            "AI NOT CONFIGURED · ALT+P SETTINGS".to_string(),
-            theme::palette().muted,
-        ),
-    };
     if !compact {
+        let provider = selected_provider(&app.provider_store);
+        let (status, color) = match app.ai_status {
+            AiStatus::Starting => ("GENERATING".to_string(), theme::palette().warning),
+            AiStatus::Error => ("ATTENTION".to_string(), theme::palette().error),
+            AiStatus::Ready => ("READY".to_string(), theme::palette().success),
+            AiStatus::Offline => match provider {
+                Some(provider) => (
+                    format!("{} · {}", provider.name, provider.model),
+                    theme::palette().muted,
+                ),
+                None => ("AI NOT CONFIGURED".to_string(), theme::palette().muted),
+            },
+        };
         frame.render_widget(
-            Paragraph::new(Span::styled(ai_status.0, Style::default().fg(ai_status.1))),
+            Paragraph::new(Line::from(vec![
+                Span::styled("● ", Style::default().fg(color)),
+                Span::styled(status, Style::default().fg(color)),
+            ]))
+            .alignment(ratatui::layout::Alignment::Right),
             cols[2],
+        );
+    }
+    if area.height > 1 {
+        let subtitle = if compact {
+            "  LOCAL-FIRST LEARNING"
+        } else {
+            "  LOCAL-FIRST LEARNING WORKSPACE"
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(subtitle, theme::muted()),
+                Span::raw("   "),
+                Span::styled(
+                    format!("Theme: {}", app.settings.theme),
+                    Style::default().fg(theme::palette().muted),
+                ),
+            ]))
+            .style(Style::default().bg(theme::palette().surface)),
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
+        );
+        frame.render_widget(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(theme::palette().border)),
+            Rect::new(area.x, area.y.saturating_add(1), area.width, 1),
         );
     }
 }
@@ -6139,20 +6334,26 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
 fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
     let width = area.width;
     let compact = app.settings.compact_layout;
-    if width < 70 {
-        app.sidebar_rect = Rect::new(0, 0, 0, 0);
-        render_main(frame, area, app);
+    if width < 76 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(1), Constraint::Length(1)])
+            .split(area);
+        app.sidebar_rect = rows[1];
+        render_main(frame, rows[0], app);
+        render_mobile_navigation(frame, rows[1], app);
         return;
     }
-    let has_context = width >= 110 && !compact;
-    let sidebar_width = if compact { 20 } else { 24 };
+    app.sidebar_rect = Rect::new(0, 0, 0, 0);
+    let has_context = width >= 112 && !compact;
+    let sidebar_width = if compact { 22 } else { 26 };
     if has_context {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([
                 Constraint::Length(sidebar_width),
-                Constraint::Min(50),
-                Constraint::Length(28),
+                Constraint::Min(48),
+                Constraint::Length(30),
             ])
             .split(area);
         app.sidebar_rect = cols[0];
@@ -6162,10 +6363,7 @@ fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
     } else {
         let cols = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([
-                Constraint::Length(sidebar_width),
-                Constraint::Min(if compact { 50 } else { 46 }),
-            ])
+            .constraints([Constraint::Length(sidebar_width), Constraint::Min(1)])
             .split(area);
         app.sidebar_rect = cols[0];
         render_sidebar(frame, cols[0], app);
@@ -6178,42 +6376,162 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         .borders(Borders::RIGHT)
         .border_style(Style::default().fg(theme::palette().border))
         .style(Style::default().bg(theme::palette().surface));
+    let inner = block.inner(area);
     frame.render_widget(block, area);
-    let inner = Rect::new(
-        area.x + 1,
-        area.y + 1,
-        area.width.saturating_sub(2),
-        area.height.saturating_sub(2),
-    );
-    let screens = [
-        Screen::Dashboard,
-        Screen::Academies,
-        Screen::LearningPlan,
-        Screen::ContinueLearning,
-        Screen::Tutor,
-        Screen::Search,
-        Screen::Statistics,
-        Screen::Settings,
-        Screen::Help,
+    if inner.height < 1 {
+        return;
+    }
+
+    let footer_height = sidebar_footer_height(inner.height);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(footer_height)])
+        .split(inner);
+    let rows = sidebar_rows(area.height);
+    let mut lines = Vec::new();
+    for entry in &rows {
+        match entry {
+            SidebarEntry::Group(label) => lines.push(Line::from(Span::styled(
+                format!("  {label}"),
+                Style::default()
+                    .fg(theme::palette().muted)
+                    .add_modifier(Modifier::BOLD),
+            ))),
+            SidebarEntry::Screen { screen, label } => {
+                let active = *screen == app.screen;
+                let style = if active {
+                    Style::default()
+                        .fg(theme::palette().accent)
+                        .bg(theme::palette().selection)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme::palette().text)
+                };
+                let label_width = usize::from(sections[0].width.saturating_sub(7));
+                let shortened = if label.chars().count() > label_width {
+                    label.chars().take(label_width.saturating_sub(1)).collect()
+                } else {
+                    (*label).to_string()
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(if active { "› " } else { "  " }, style),
+                    Span::styled(format!("{shortened:<label_width$}"), style),
+                    Span::styled(format!(" {}", screen.shortcut()), theme::muted()),
+                ]));
+            }
+        }
+    }
+    frame.render_widget(Paragraph::new(lines), sections[0]);
+    render_sidebar_footer(frame, sections[1], app);
+}
+
+fn sidebar_rows(sidebar_height: u16) -> Vec<SidebarEntry> {
+    let navigation_height = sidebar_height.saturating_sub(sidebar_footer_height(sidebar_height));
+    if usize::from(navigation_height) >= sidebar_entries().len() {
+        sidebar_entries().to_vec()
+    } else {
+        sidebar_entries()
+            .iter()
+            .filter(|entry| matches!(entry, SidebarEntry::Screen { .. }))
+            .copied()
+            .collect()
+    }
+}
+
+fn sidebar_footer_height(height: u16) -> u16 {
+    if height >= 6 {
+        4
+    } else if height >= 3 {
+        2
+    } else {
+        0
+    }
+}
+
+fn selected_provider(store: &ProviderStore) -> Option<&ProviderConfig> {
+    store
+        .active_provider
+        .as_deref()
+        .and_then(|id| store.providers.iter().find(|provider| provider.id == id))
+        .or_else(|| store.providers.iter().find(|provider| provider.is_default))
+}
+
+fn render_sidebar_footer(frame: &mut Frame, area: Rect, app: &App) {
+    if area.height <= 1 {
+        return;
+    }
+    let provider = selected_provider(&app.provider_store);
+    let (state, state_color) = match app.ai_status {
+        AiStatus::Starting => ("AI GENERATING", theme::palette().warning),
+        AiStatus::Error => ("AI NEEDS ATTENTION", theme::palette().error),
+        AiStatus::Ready => ("AI READY", theme::palette().success),
+        AiStatus::Offline if provider.is_some() => ("AI CONFIGURED", theme::palette().muted),
+        AiStatus::Offline => ("AI NOT CONFIGURED", theme::palette().muted),
+    };
+    let provider_name = provider
+        .map(|config| config.name.as_str())
+        .unwrap_or("Local learning data");
+    let session = app
+        .active_learning_session
+        .as_ref()
+        .map(|session| format!("Session · {}", session.teaching_stage.label()))
+        .unwrap_or_else(|| "SQLite · available offline".into());
+    let lines = [
+        Line::from(Span::styled(
+            format!("● {state}"),
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(provider_name, theme::muted())),
+        Line::from(Span::styled(session, theme::muted())),
     ];
-    let mut lines = vec![Line::from(Span::styled(" MAIN MENU", theme::muted()))];
-    for screen in screens {
-        let active = screen == app.screen;
-        let prefix = if active { "› " } else { "  " };
+    frame.render_widget(
+        Block::default()
+            .borders(Borders::TOP)
+            .border_style(Style::default().fg(theme::palette().border)),
+        area,
+    );
+    frame.render_widget(
+        Paragraph::new(
+            lines
+                .into_iter()
+                .take(usize::from(area.height.saturating_sub(1)))
+                .collect::<Vec<_>>(),
+        )
+        .style(Style::default().bg(theme::palette().surface))
+        .wrap(Wrap { trim: true }),
+        Rect::new(
+            area.x,
+            area.y.saturating_add(1),
+            area.width,
+            area.height.saturating_sub(1),
+        ),
+    );
+}
+
+fn render_mobile_navigation(frame: &mut Frame, area: Rect, app: &App) {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Ratio(1, MOBILE_NAV.len() as u32); 6])
+        .split(area);
+    for ((screen, label), column) in MOBILE_NAV.iter().zip(columns.iter()) {
+        let active = screen.is_some_and(|screen| screen == app.screen);
         let style = if active {
             Style::default()
                 .fg(theme::palette().accent)
+                .bg(theme::palette().selection)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::palette().text)
+            Style::default().fg(theme::palette().muted)
         };
-        lines.push(Line::from(vec![
-            Span::styled(prefix, style),
-            Span::styled(format!("{:<16}", screen.title()), style),
-            Span::styled(screen.shortcut().to_string(), theme::muted()),
-        ]));
+        frame.render_widget(
+            Paragraph::new(*label)
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(style),
+            *column,
+        );
     }
-    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -6406,10 +6724,10 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
             );
         }
         Screen::Tutor => {
-            let tutor_columns = if area.width < 90 {
+            let tutor_columns = if area.width < 90 || area.height < 20 {
                 Layout::default()
                     .direction(Direction::Vertical)
-                    .constraints([Constraint::Length(5), Constraint::Min(8)])
+                    .constraints([Constraint::Length(4), Constraint::Min(3)])
                     .split(area)
             } else {
                 Layout::default()
@@ -6482,7 +6800,7 @@ fn render_catalog_error(frame: &mut Frame, area: Rect, error: &str) {
     let block = Block::default()
         .title(" Academic catalog unavailable ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().warning));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -6532,10 +6850,29 @@ fn render_context(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(""),
             Line::from("Open Academies to view SQLite-backed content."),
         ],
-        Screen::Tutor => vec![
-            Line::from("Local AI context"),
-            Line::from("No model loaded"),
-        ],
+        Screen::Tutor => {
+            let mut lines = vec![Line::from(Span::styled("AI PROVIDER", theme::muted()))];
+            if let Some(provider) = selected_provider(&app.provider_store) {
+                lines.push(Line::from(provider.name.as_str()));
+                lines.push(Line::from(Span::styled(
+                    provider.model.as_str(),
+                    theme::muted(),
+                )));
+            } else {
+                lines.push(Line::from("Not configured"));
+                lines.push(Line::from("AI is optional; lessons work offline."));
+            }
+            lines.push(Line::from(""));
+            if let Some(session) = &app.active_learning_session {
+                lines.push(Line::from(Span::styled("TEACHING SESSION", theme::muted())));
+                lines.push(Line::from(session.teaching_stage.label()));
+                lines.push(Line::from(session.current_concept.as_str()));
+            } else {
+                lines.push(Line::from(Span::styled("TEACHING SESSION", theme::muted())));
+                lines.push(Line::from("No active session"));
+            }
+            lines
+        }
         _ => vec![
             Line::from(app.screen.title()),
             Line::from(""),
@@ -6549,7 +6886,7 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
     let block = ratatui::widgets::Block::default()
         .title(format!(" {screen_title} ", screen_title = screen.title()))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -6592,16 +6929,16 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
 }
 
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
+    let style = Style::default().bg(theme::palette().surface_alt);
     if area.width < 60 {
         frame.render_widget(
             Paragraph::new(Line::from(vec![
-                Span::styled(app.screen.shortcut(), theme::accent()),
-                Span::raw(" Go  "),
-                Span::styled("Ctrl+K", theme::accent()),
-                Span::raw(" Menu  "),
+                Span::styled(format!(" {} ", app.screen.shortcut()), theme::accent()),
+                Span::styled(app.screen.title(), theme::title()),
+                Span::raw(" · "),
                 Span::raw(app.message.as_str()),
             ]))
-            .style(theme::muted()),
+            .style(style),
             area,
         );
         return;
@@ -6609,29 +6946,36 @@ fn render_status(frame: &mut Frame, area: Rect, app: &App) {
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
-            Constraint::Percentage(25),
-            Constraint::Percentage(55),
-            Constraint::Percentage(20),
+            Constraint::Percentage(28),
+            Constraint::Percentage(48),
+            Constraint::Percentage(24),
         ])
         .split(area);
     frame.render_widget(
-        Paragraph::new(format!(" {title} ", title = app.screen.title())).style(theme::accent()),
+        Paragraph::new(Line::from(vec![
+            Span::styled(" LOCAL  ", theme::muted()),
+            Span::styled(app.screen.title(), theme::accent()),
+        ]))
+        .style(style),
         cols[0],
     );
     frame.render_widget(
-        Paragraph::new(app.message.to_string()).style(theme::muted()),
+        Paragraph::new(app.message.as_str()).style(
+            Style::default()
+                .fg(theme::palette().muted)
+                .bg(theme::palette().surface_alt),
+        ),
         cols[1],
     );
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled("Ctrl+K", theme::accent()),
-            Span::raw(" Menu  "),
+            Span::raw(" Commands  "),
             Span::styled("?", theme::accent()),
-            Span::raw(" Help  "),
-            Span::styled(app.screen.shortcut(), theme::accent()),
-            Span::raw(" Go"),
+            Span::raw(" Help"),
         ]))
-        .style(theme::muted()),
+        .alignment(ratatui::layout::Alignment::Right)
+        .style(style),
         cols[2],
     );
 }
@@ -6866,18 +7210,26 @@ mod audit_tests {
         let (_temporary, database) = TemporaryDatabase::open();
         let mut app = App::new(database).unwrap();
         app.sidebar_rect = Rect::new(0, 0, 24, 20);
+        let rows = sidebar_rows(app.sidebar_rect.height);
+        let row_for = |target| {
+            rows.iter()
+                .position(
+                    |entry| matches!(entry, SidebarEntry::Screen { screen, .. } if *screen == target),
+                )
+                .unwrap() as u16
+        };
 
         handle_mouse(
             &mut app,
             4,
-            6,
+            row_for(Screen::Tutor),
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
         );
         assert_eq!(app.screen, Screen::Tutor);
         handle_mouse(
             &mut app,
             4,
-            7,
+            row_for(Screen::Search),
             MouseEventKind::Down(crossterm::event::MouseButton::Left),
         );
         assert_eq!(app.screen, Screen::Search);
@@ -6888,10 +7240,72 @@ mod audit_tests {
     }
 
     #[test]
+    fn compact_navigation_opens_pages_and_command_palette_by_touch() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.sidebar_rect = Rect::new(0, 10, 48, 1);
+
+        handle_mouse(
+            &mut app,
+            36,
+            10,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        );
+        assert_eq!(app.screen, Screen::Search);
+        assert!(app.search_open);
+
+        handle_mouse(
+            &mut app,
+            44,
+            10,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        );
+        assert!(app.palette_open);
+
+        let backend = ratatui::backend::TestBackend::new(48, 16);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render(frame, &mut app)).unwrap();
+        let tutor_row = app.palette_rect.y + 2 + 4;
+        let tutor_column = app.palette_rect.x + 3;
+        handle_mouse(
+            &mut app,
+            tutor_column,
+            tutor_row,
+            MouseEventKind::Down(crossterm::event::MouseButton::Left),
+        );
+        assert_eq!(app.screen, Screen::Tutor);
+        assert!(!app.palette_open);
+    }
+
+    #[test]
+    fn command_palette_filters_and_navigates_with_keyboard() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        open_palette(&mut app);
+        for _ in 0..2 {
+            handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE).unwrap();
+        }
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.screen, Screen::ContinueLearning);
+        assert!(!app.palette_open);
+
+        open_palette(&mut app);
+        for character in "provider".chars() {
+            handle_key(&mut app, KeyCode::Char(character), KeyModifiers::NONE).unwrap();
+        }
+        assert_eq!(
+            filtered_palette_commands(&app.palette_input),
+            ["AI Providers"]
+        );
+        handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
+        assert_eq!(app.screen, Screen::Providers);
+    }
+
+    #[test]
     fn primary_screens_render_at_compact_normal_and_wide_terminal_sizes() {
         let (_temporary, database) = TemporaryDatabase::open();
         let mut app = App::new(database).unwrap();
-        for (width, height) in [(56, 14), (80, 24), (120, 40)] {
+        for (width, height) in [(48, 16), (56, 14), (60, 20), (80, 24), (80, 30), (120, 40)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
             for screen in [
@@ -8029,7 +8443,7 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
     let block = Block::default()
         .title(" Provider Configuration ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -8099,55 +8513,64 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
 fn render_palette(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
     let width = 64.min(area.width.saturating_sub(4));
-    let height = 12.min(area.height.saturating_sub(4));
+    let height = 14.min(area.height.saturating_sub(2));
     let x = area.x + (area.width.saturating_sub(width)) / 2;
     let y = area.y + (area.height.saturating_sub(height)) / 2;
     let rect = Rect::new(x, y, width, height);
     app.palette_rect = rect;
     frame.render_widget(Clear, rect);
     let block = Block::default()
-        .title(" Command Palette ")
+        .title(" Commands ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::palette().secondary));
+        .border_type(ratatui::widgets::BorderType::Plain)
+        .border_style(Style::default().fg(theme::palette().accent))
+        .style(Style::default().bg(theme::palette().surface));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
-    let commands = [
-        "Continue last lesson",
-        "Open Rust course",
-        "Ask AI tutor",
-        "Open knowledge library",
-        "Start an exam",
-        "Explore academies",
-        "Open learning history",
-        "Open settings",
-    ];
-    let mut items: Vec<ListItem> = commands
+    let commands = filtered_palette_commands(&app.palette_input);
+    app.palette_selected = app.palette_selected.min(commands.len().saturating_sub(1));
+    let list_area = Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    );
+    let (visible, offset) = visible_palette_commands(
+        &app.palette_input,
+        app.palette_selected,
+        usize::from(list_area.height),
+    );
+    let items = visible
         .iter()
-        .filter(|c| c.to_lowercase().contains(&app.palette_input.to_lowercase()))
-        .map(|c| ListItem::new(*c))
-        .collect();
+        .map(|command| ListItem::new(*command))
+        .collect::<Vec<_>>();
     if items.is_empty() {
-        items.push(ListItem::new("No matching command"));
+        frame.render_widget(
+            Paragraph::new("No matching command").style(theme::muted()),
+            list_area,
+        );
+    } else {
+        let mut state = ratatui::widgets::ListState::default();
+        state.select(Some(app.palette_selected.saturating_sub(offset)));
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_style(
+                    Style::default()
+                        .fg(theme::palette().accent)
+                        .bg(theme::palette().selection)
+                        .add_modifier(Modifier::BOLD),
+                )
+                .highlight_symbol("› "),
+            list_area,
+            &mut state,
+        );
     }
     frame.render_widget(
-        List::new(items)
-            .highlight_style(
-                Style::default()
-                    .fg(theme::palette().accent)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("› "),
-        Rect::new(
-            inner.x,
-            inner.y + 1,
-            inner.width,
-            inner.height.saturating_sub(1),
+        Paragraph::new(format!("> {}", app.palette_input)).style(
+            Style::default()
+                .fg(theme::palette().text)
+                .bg(theme::palette().surface_alt),
         ),
-    );
-    frame.render_widget(
-        Paragraph::new(format!("> {}", app.palette_input))
-            .style(Style::default().fg(theme::palette().text)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 }
@@ -8164,7 +8587,7 @@ fn render_help(frame: &mut Frame) {
     let block = Block::default()
         .title(" Keyboard Shortcuts ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);

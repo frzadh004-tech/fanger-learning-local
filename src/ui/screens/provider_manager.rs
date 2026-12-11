@@ -27,7 +27,7 @@ pub fn render(
     let list_block = Block::default()
         .title(" AI Providers ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let list_inner = list_block.inner(columns[0]);
     frame.render_widget(list_block, columns[0]);
@@ -79,7 +79,7 @@ pub fn render(
     let detail = Block::default()
         .title(" Actions & Status ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let detail_inner = detail.inner(columns[1]);
     frame.render_widget(detail, columns[1]);

@@ -21,7 +21,7 @@ pub fn render(
     let left = Block::default()
         .title(" Help Topics ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(columns[0]);
     frame.render_widget(left, columns[0]);
@@ -54,7 +54,7 @@ pub fn render(
     let right = Block::default()
         .title(" Article ".to_string())
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(columns[1]);
     frame.render_widget(right, columns[1]);

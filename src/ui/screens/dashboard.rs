@@ -21,6 +21,40 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, database: &Database) {
         }
     };
 
+    if area.height < 16 || area.width < 48 {
+        let block = components::panel("Learning Workspace", area);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let mut lines = Vec::new();
+        if let Some(lesson) = summary.recent_lessons.first() {
+            lines.push(Line::from(Span::styled("CONTINUE", theme::muted())));
+            lines.push(Line::from(Span::styled(
+                lesson.title.as_str(),
+                theme::title(),
+            )));
+            lines.push(Line::from(format!("{} · {}", lesson.course, lesson.status)));
+        } else {
+            lines.push(Line::from(
+                "No learning activity yet · [A] Browse academies",
+            ));
+        }
+        lines.push(Line::from(format!(
+            "{} completed · {} reviews due · {} assessments",
+            summary.completed_lessons, summary.due_reviews, summary.completed_assessments
+        )));
+        if let Some(course) = summary.active_courses.first() {
+            lines.push(Line::from(format!(
+                "Active: {} · {}/{} lessons",
+                course.title, course.completed_lessons, course.total_lessons
+            )));
+        }
+        lines.push(Line::from(
+            "[C] Continue  [A] Academies  [T] AI Professor  [Ctrl+K] More",
+        ));
+        frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        return;
+    }
+
     let mobile = area.width < 70;
     let sections = if mobile {
         Layout::default()
@@ -28,17 +62,16 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, database: &Database) {
             .constraints([
                 Constraint::Length(7),
                 Constraint::Length(5),
-                Constraint::Min(5),
+                Constraint::Min(3),
             ])
             .split(area)
     } else {
         Layout::default()
             .direction(Direction::Vertical)
-            .margin(1)
             .constraints([
                 Constraint::Length(8),
                 Constraint::Length(5),
-                Constraint::Min(8),
+                Constraint::Min(3),
             ])
             .split(area)
     };

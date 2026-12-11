@@ -10,9 +10,10 @@ pub fn panel(title: &str, _area: Rect) -> ratatui::widgets::Block<'static> {
     Block::default()
         .title(Line::from(Span::styled(
             format!(" {title} "),
-            theme::title(),
+            theme::accent(),
         )))
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_type(BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border))
+        .style(Style::default().bg(theme::palette().surface))
 }

@@ -17,15 +17,22 @@ pub fn render(
     catalog: &mut CatalogState,
     search: &str,
 ) -> Result<(Rect, usize), DatabaseError> {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
-        .split(area);
+    let columns = if area.width < 60 || area.height < 18 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+            .split(area)
+    };
     let left = Block::default()
         .title(" Catalog ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::palette().border))
-        .border_type(ratatui::widgets::BorderType::Rounded);
+        .border_type(ratatui::widgets::BorderType::Plain);
     let list_area = left.inner(columns[0]);
     frame.render_widget(left, columns[0]);
     let view = catalog.view(database, search)?;
@@ -63,7 +70,7 @@ pub fn render(
         .title(format!(" {} ", view.heading))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(theme::palette().border))
-        .border_type(ratatui::widgets::BorderType::Rounded);
+        .border_type(ratatui::widgets::BorderType::Plain);
     let details_area = details.inner(columns[1]);
     frame.render_widget(details, columns[1]);
     let is_lesson = matches!(

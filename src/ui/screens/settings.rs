@@ -36,7 +36,7 @@ pub fn render(
     let left = Block::default()
         .title(" Settings ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(cols[0]);
     frame.render_widget(left, cols[0]);
@@ -61,7 +61,7 @@ pub fn render(
     let right = Block::default()
         .title(format!(" {} ", category))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(cols[1]);
     frame.render_widget(right, cols[1]);

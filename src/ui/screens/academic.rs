@@ -62,14 +62,21 @@ pub fn render_reader(
             return;
         }
     };
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
-        .split(area);
+    let panes = if area.width < 60 || area.height < 18 {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(5), Constraint::Min(1)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(30), Constraint::Percentage(70)])
+            .split(area)
+    };
     let contents = Block::default()
         .title(" Contents ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let contents_inner = contents.inner(panes[0]);
     frame.render_widget(contents, panes[0]);
@@ -111,7 +118,7 @@ pub fn render_reader(
     let body = Block::default()
         .title(format!(" {} ", lesson.title))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let body_inner = body.inner(panes[1]);
     frame.render_widget(body, panes[1]);
@@ -272,7 +279,7 @@ pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, view: Learni
             " What do you need to learn? "
         })
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -428,7 +435,7 @@ pub fn render_notes(
     let list_block = Block::default()
         .title(" Notes ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let list_inner = list_block.inner(panes[0]);
     frame.render_widget(list_block, panes[0]);
@@ -458,7 +465,7 @@ pub fn render_notes(
     let detail = Block::default()
         .title(" Note detail ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = detail.inner(panes[1]);
     frame.render_widget(detail, panes[1]);
@@ -499,7 +506,7 @@ pub fn render_search(
     let query_block = Block::default()
         .title(" Search all local learning content · Ctrl+F ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     frame.render_widget(
         Paragraph::new(format!("> {query}")).block(query_block),
@@ -508,7 +515,7 @@ pub fn render_search(
     let list_block = Block::default()
         .title(" Results ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = list_block.inner(chunks[1]);
     frame.render_widget(list_block, chunks[1]);
@@ -580,7 +587,7 @@ pub fn render_reviews(
     let block = Block::default()
         .title(" Due Review Items ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -644,7 +651,7 @@ pub fn render_assessments(
     let block = Block::default()
         .title(" Assessments ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -846,7 +853,7 @@ pub fn render_assessment_draft(
     let block = Block::default()
         .title(" Assessment Draft · Not Saved ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -907,7 +914,7 @@ fn render_empty(frame: &mut ratatui::Frame, area: Rect, title: &str, message: &s
     let block = Block::default()
         .title(format!(" {title} "))
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -918,7 +925,7 @@ fn render_error(frame: &mut ratatui::Frame, area: Rect, error: &str) {
     let block = Block::default()
         .title(" Academic data unavailable ")
         .borders(Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().warning));
     let inner = block.inner(area);
     frame.render_widget(block, area);
