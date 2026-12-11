@@ -14,5 +14,5 @@ pub fn panel(title: &str, _area: Rect) -> ratatui::widgets::Block<'static> {
         )))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER))
+        .border_style(Style::default().fg(theme::palette().border))
 }

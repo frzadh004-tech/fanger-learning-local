@@ -70,7 +70,7 @@ pub fn render_reader(
         .title(" Contents ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let contents_inner = contents.inner(panes[0]);
     frame.render_widget(contents, panes[0]);
     let mut section_items = sections
@@ -100,8 +100,8 @@ pub fn render_reader(
             .highlight_symbol("› ")
             .highlight_style(
                 Style::default()
-                    .fg(theme::CYAN)
-                    .bg(theme::PANEL_ALT)
+                    .fg(theme::palette().accent)
+                    .bg(theme::palette().surface_alt)
                     .add_modifier(Modifier::BOLD),
             ),
         contents_inner,
@@ -112,7 +112,7 @@ pub fn render_reader(
         .title(format!(" {} ", lesson.title))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let body_inner = body.inner(panes[1]);
     frame.render_widget(body, panes[1]);
     let selected_section = sections.get(section_selected);
@@ -211,7 +211,7 @@ fn append_section_content<'a>(
             lines.extend(content.lines().map(|line| {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::GREEN),
+                    Style::default().fg(theme::palette().success),
                 ))
             }));
         }
@@ -226,7 +226,7 @@ fn append_section_content<'a>(
             lines.extend(content.lines().map(|line| {
                 Line::from(Span::styled(
                     line.to_string(),
-                    Style::default().fg(theme::CYAN),
+                    Style::default().fg(theme::palette().accent),
                 ))
             }));
         }
@@ -273,7 +273,7 @@ pub fn render_learning_plan(frame: &mut ratatui::Frame, area: Rect, view: Learni
         })
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(plan) = plan {
@@ -429,7 +429,7 @@ pub fn render_notes(
         .title(" Notes ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let list_inner = list_block.inner(panes[0]);
     frame.render_widget(list_block, panes[0]);
     let items = notes
@@ -446,9 +446,11 @@ pub fn render_notes(
         state.select(Some(selected.min(items.len() - 1)));
     }
     frame.render_stateful_widget(
-        List::new(items)
-            .highlight_symbol("› ")
-            .highlight_style(Style::default().fg(theme::CYAN).bg(theme::PANEL_ALT)),
+        List::new(items).highlight_symbol("› ").highlight_style(
+            Style::default()
+                .fg(theme::palette().accent)
+                .bg(theme::palette().surface_alt),
+        ),
         list_inner,
         &mut state,
     );
@@ -457,7 +459,7 @@ pub fn render_notes(
         .title(" Note detail ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = detail.inner(panes[1]);
     frame.render_widget(detail, panes[1]);
     let mut lines = if let Some(note) = notes.get(selected) {
@@ -498,7 +500,7 @@ pub fn render_search(
         .title(" Search all local learning content · Ctrl+F ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     frame.render_widget(
         Paragraph::new(format!("> {query}")).block(query_block),
         chunks[0],
@@ -507,7 +509,7 @@ pub fn render_search(
         .title(" Results ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = list_block.inner(chunks[1]);
     frame.render_widget(list_block, chunks[1]);
     let items = if results.is_empty() {
@@ -536,9 +538,11 @@ pub fn render_search(
         state.select(Some(selected.min(results.len() - 1)));
     }
     frame.render_stateful_widget(
-        List::new(items)
-            .highlight_symbol("› ")
-            .highlight_style(Style::default().fg(theme::CYAN).bg(theme::PANEL_ALT)),
+        List::new(items).highlight_symbol("› ").highlight_style(
+            Style::default()
+                .fg(theme::palette().accent)
+                .bg(theme::palette().surface_alt),
+        ),
         inner,
         &mut state,
     );
@@ -577,7 +581,7 @@ pub fn render_reviews(
         .title(" Due Review Items ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     if reviews.is_empty() {
@@ -594,9 +598,11 @@ pub fn render_reviews(
         let mut state = ListState::default();
         state.select(Some(selected.min(items.len() - 1)));
         frame.render_stateful_widget(
-            List::new(items)
-                .highlight_symbol("› ")
-                .highlight_style(Style::default().fg(theme::CYAN).bg(theme::PANEL_ALT)),
+            List::new(items).highlight_symbol("› ").highlight_style(
+                Style::default()
+                    .fg(theme::palette().accent)
+                    .bg(theme::palette().surface_alt),
+            ),
             inner,
             &mut state,
         );
@@ -639,7 +645,7 @@ pub fn render_assessments(
         .title(" Assessments ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut lines = Vec::new();
@@ -841,7 +847,7 @@ pub fn render_assessment_draft(
         .title(" Assessment Draft · Not Saved ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let mut lines = vec![
@@ -902,7 +908,7 @@ fn render_empty(frame: &mut ratatui::Frame, area: Rect, title: &str, message: &s
         .title(format!(" {title} "))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(message).wrap(Wrap { trim: true }), inner);
@@ -913,7 +919,7 @@ fn render_error(frame: &mut ratatui::Frame, area: Rect, error: &str) {
         .title(" Academic data unavailable ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::AMBER));
+        .border_style(Style::default().fg(theme::palette().warning));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(error).wrap(Wrap { trim: true }), inner);

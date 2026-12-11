@@ -209,6 +209,7 @@ impl App {
         let (store, provider_load_error) = ProviderStore::load_with_error();
         let (conversation_store, conversation_load_error) = ConversationStore::load_with_error();
         let (settings, settings_load_error) = crate::settings::Settings::load_with_error();
+        theme::set_theme(&settings.theme);
         let mut app = Self {
             database,
             screen: Screen::Dashboard,
@@ -4913,7 +4914,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Enter if app.settings_selected == 4 => app.screen = Screen::Help,
             KeyCode::Esc => app.screen = Screen::Dashboard,
             KeyCode::Char('a') if app.settings_selected == 1 => {
-                app.message = "Theme switching is not available in this build".into();
+                let names = theme::built_in_names();
+                let current = names
+                    .iter()
+                    .position(|name| *name == app.settings.theme)
+                    .unwrap_or(0);
+                app.settings.theme = names[(current + 1) % names.len()].to_string();
+                theme::set_theme(&app.settings.theme);
+                app.message = format!("Theme preview: {} · press S to save", app.settings.theme);
             }
             KeyCode::Char('t') => {
                 if app.settings_selected == 4 {
@@ -5694,7 +5702,7 @@ fn execute_palette(app: &mut App) {
 
 fn render(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    let outer = Block::default().style(Style::default().bg(theme::BG));
+    let outer = Block::default().style(Style::default().bg(theme::palette().background));
     frame.render_widget(outer, area);
     let root = Layout::default()
         .direction(Direction::Vertical)
@@ -5789,7 +5797,7 @@ fn render_note_editor(frame: &mut Frame, form: &NoteForm) -> Rect {
         })
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let title_style = if form.active_field == 0 {
@@ -5834,7 +5842,7 @@ fn render_section_editor(frame: &mut Frame, form: &SectionForm) -> Rect {
         })
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let section_type = match form.type_index % 10 {
@@ -5871,7 +5879,7 @@ fn render_assessment_editor(frame: &mut Frame, form: &AssessmentForm) -> Rect {
         .title(" Create Lesson Quiz ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let labels = [
@@ -5929,7 +5937,7 @@ fn render_search_dialog(frame: &mut Frame, app: &App) {
         .title(" Search local academic content ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(
@@ -5968,7 +5976,7 @@ fn render_catalog_form(frame: &mut Frame, form: &crate::academies::CatalogForm) 
         .title(format!(" {} ", form.title()))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let mut lines = form
@@ -6010,7 +6018,7 @@ fn render_text_dialog(frame: &mut Frame, title: &str, value: &str, hint: &str) {
         .title(format!(" {title} "))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(
@@ -6035,7 +6043,7 @@ fn render_confirm_dialog(frame: &mut Frame, title: &str, text: &str, hint: &str)
         .title(format!(" {title} "))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(
@@ -6049,18 +6057,26 @@ fn render_confirm_dialog(frame: &mut Frame, title: &str, text: &str, hint: &str)
 }
 
 fn render_header(frame: &mut Frame, area: Rect, app: &App) {
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(28),
-            Constraint::Percentage(32),
-            Constraint::Percentage(40),
-        ])
-        .split(area);
+    let compact = area.width < 80;
+    let cols = if compact {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(16), Constraint::Min(8)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([
+                Constraint::Percentage(28),
+                Constraint::Percentage(32),
+                Constraint::Percentage(40),
+            ])
+            .split(area)
+    };
     frame.render_widget(
         Block::default()
             .borders(Borders::BOTTOM)
-            .border_style(Style::default().fg(theme::BORDER)),
+            .border_style(Style::default().fg(theme::palette().border)),
         area,
     );
     frame.render_widget(
@@ -6068,13 +6084,13 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
             Span::styled(
                 "FANGER",
                 Style::default()
-                    .fg(theme::CYAN)
+                    .fg(theme::palette().accent)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
                 " ACADEMY",
                 Style::default()
-                    .fg(theme::TEXT)
+                    .fg(theme::palette().text)
                     .add_modifier(Modifier::BOLD),
             ),
         ])),
@@ -6101,21 +6117,23 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
                 .find(|provider| provider.is_default)
         });
     let ai_status = match (app.ai_status, active_provider) {
-        (AiStatus::Starting, _) => ("AI GENERATING".to_string(), theme::AMBER),
-        (AiStatus::Error, _) => ("AI ERROR".to_string(), theme::AMBER),
+        (AiStatus::Starting, _) => ("AI GENERATING".to_string(), theme::palette().warning),
+        (AiStatus::Error, _) => ("AI ERROR".to_string(), theme::palette().warning),
         (_, Some(provider)) => (
             format!("AI {} · {}", provider.name, provider.model),
-            theme::GREEN,
+            theme::palette().success,
         ),
         (_, None) => (
             "AI NOT CONFIGURED · ALT+P SETTINGS".to_string(),
-            theme::MUTED,
+            theme::palette().muted,
         ),
     };
-    frame.render_widget(
-        Paragraph::new(Span::styled(ai_status.0, Style::default().fg(ai_status.1))),
-        cols[2],
-    );
+    if !compact {
+        frame.render_widget(
+            Paragraph::new(Span::styled(ai_status.0, Style::default().fg(ai_status.1))),
+            cols[2],
+        );
+    }
 }
 
 fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
@@ -6158,8 +6176,8 @@ fn render_shell(frame: &mut Frame, area: Rect, app: &mut App) {
 fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .borders(Borders::RIGHT)
-        .border_style(Style::default().fg(theme::BORDER))
-        .style(Style::default().bg(theme::PANEL));
+        .border_style(Style::default().fg(theme::palette().border))
+        .style(Style::default().bg(theme::palette().surface));
     frame.render_widget(block, area);
     let inner = Rect::new(
         area.x + 1,
@@ -6184,10 +6202,10 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
         let prefix = if active { "› " } else { "  " };
         let style = if active {
             Style::default()
-                .fg(theme::CYAN)
+                .fg(theme::palette().accent)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::TEXT)
+            Style::default().fg(theme::palette().text)
         };
         lines.push(Line::from(vec![
             Span::styled(prefix, style),
@@ -6201,7 +6219,7 @@ fn render_sidebar(frame: &mut Frame, area: Rect, app: &App) {
 fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
     let block = Block::default()
         .borders(Borders::NONE)
-        .style(Style::default().bg(theme::BG));
+        .style(Style::default().bg(theme::palette().background));
     frame.render_widget(block, area);
     match app.screen {
         Screen::Dashboard => screens::dashboard::render(frame, area, &app.database),
@@ -6465,7 +6483,7 @@ fn render_catalog_error(frame: &mut Frame, area: Rect, error: &str) {
         .title(" Academic catalog unavailable ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::AMBER));
+        .border_style(Style::default().fg(theme::palette().warning));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     frame.render_widget(
@@ -6481,8 +6499,8 @@ fn render_context(frame: &mut Frame, area: Rect, app: &App) {
     let block = Block::default()
         .title(" Context ")
         .borders(Borders::LEFT)
-        .border_style(Style::default().fg(theme::BORDER))
-        .style(Style::default().bg(theme::PANEL));
+        .border_style(Style::default().fg(theme::palette().border))
+        .style(Style::default().bg(theme::palette().surface));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let body = match app.screen {
@@ -6532,7 +6550,7 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
         .title(format!(" {screen_title} ", screen_title = screen.title()))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let body = match screen {
@@ -6574,6 +6592,20 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
 }
 
 fn render_status(frame: &mut Frame, area: Rect, app: &App) {
+    if area.width < 60 {
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(app.screen.shortcut(), theme::accent()),
+                Span::raw(" Go  "),
+                Span::styled("Ctrl+K", theme::accent()),
+                Span::raw(" Menu  "),
+                Span::raw(app.message.as_str()),
+            ]))
+            .style(theme::muted()),
+            area,
+        );
+        return;
+    }
     let cols = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([
@@ -7998,7 +8030,7 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
         .title(" Provider Configuration ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let kind = if p.kind == crate::ai::providers::ProviderKind::Local {
@@ -8033,11 +8065,11 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
     for (i, label) in labels.iter().enumerate() {
         let style = if i == app.provider_field {
             Style::default()
-                .fg(theme::CYAN)
-                .bg(theme::PANEL_ALT)
+                .fg(theme::palette().accent)
+                .bg(theme::palette().surface_alt)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::TEXT)
+            Style::default().fg(theme::palette().text)
         };
         lines.push(Line::from(Span::styled(
             format!(
@@ -8077,7 +8109,7 @@ fn render_palette(frame: &mut Frame, app: &mut App) {
         .title(" Command Palette ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     let commands = [
@@ -8102,7 +8134,7 @@ fn render_palette(frame: &mut Frame, app: &mut App) {
         List::new(items)
             .highlight_style(
                 Style::default()
-                    .fg(theme::CYAN)
+                    .fg(theme::palette().accent)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("› "),
@@ -8114,7 +8146,8 @@ fn render_palette(frame: &mut Frame, app: &mut App) {
         ),
     );
     frame.render_widget(
-        Paragraph::new(format!("> {}", app.palette_input)).style(Style::default().fg(theme::TEXT)),
+        Paragraph::new(format!("> {}", app.palette_input))
+            .style(Style::default().fg(theme::palette().text)),
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 }
@@ -8132,7 +8165,7 @@ fn render_help(frame: &mut Frame) {
         .title(" Keyboard Shortcuts ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::VIOLET));
+        .border_style(Style::default().fg(theme::palette().secondary));
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
     frame.render_widget(

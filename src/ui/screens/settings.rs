@@ -37,7 +37,7 @@ pub fn render(
         .title(" Settings ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(cols[0]);
     frame.render_widget(left, cols[0]);
     let items: Vec<ListItem> = categories
@@ -46,11 +46,11 @@ pub fn render(
         .map(|(i, category)| {
             let style = if i == selected {
                 Style::default()
-                    .fg(theme::CYAN)
-                    .bg(theme::PANEL_ALT)
+                    .fg(theme::palette().accent)
+                    .bg(theme::palette().surface_alt)
                     .add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(theme::TEXT)
+                Style::default().fg(theme::palette().text)
             };
             ListItem::new(Line::from(Span::styled(*category, style)))
         })
@@ -62,7 +62,7 @@ pub fn render(
         .title(format!(" {} ", category))
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(cols[1]);
     frame.render_widget(right, cols[1]);
     let mut lines = Vec::new();
@@ -72,9 +72,7 @@ pub fn render(
         }
         "Appearance" => {
             lines.push(Line::from(format!("Theme: {}", settings.theme)));
-            lines.push(Line::from(
-                "Theme switching is not available in this build.",
-            ));
+            lines.push(Line::from("A  Preview next built-in theme").style(theme::accent()));
             lines.push(Line::from(format!(
                 "Compact layout: {}",
                 if settings.compact_layout {
@@ -154,7 +152,7 @@ pub fn render(
     lines.push(Line::from(""));
     let hint = match selected {
         0 => "N Edit name  S Save",
-        1 => "T Compact layout  M Mouse  B Paste  S Save",
+        1 => "A Next theme  T Compact  M Mouse  B Paste  S Save",
         2 => "Enter Open AI & Models  S Save",
         3 => "T Change history limit  S Save",
         _ => "Enter Open Help  S Save",

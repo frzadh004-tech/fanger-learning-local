@@ -24,7 +24,7 @@ pub fn render(
     let left = Block::default()
         .title(" Catalog ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::BORDER))
+        .border_style(Style::default().fg(theme::palette().border))
         .border_type(ratatui::widgets::BorderType::Rounded);
     let list_area = left.inner(columns[0]);
     frame.render_widget(left, columns[0]);
@@ -50,8 +50,8 @@ pub fn render(
         List::new(items)
             .highlight_style(
                 Style::default()
-                    .fg(theme::CYAN)
-                    .bg(theme::PANEL_ALT)
+                    .fg(theme::palette().accent)
+                    .bg(theme::palette().surface_alt)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("› "),
@@ -62,7 +62,7 @@ pub fn render(
     let details = Block::default()
         .title(format!(" {} ", view.heading))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme::BORDER))
+        .border_style(Style::default().fg(theme::palette().border))
         .border_type(ratatui::widgets::BorderType::Rounded);
     let details_area = details.inner(columns[1]);
     frame.render_widget(details, columns[1]);

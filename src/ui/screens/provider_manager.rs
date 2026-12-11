@@ -28,7 +28,7 @@ pub fn render(
         .title(" AI Providers ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let list_inner = list_block.inner(columns[0]);
     frame.render_widget(list_block, columns[0]);
     let mut items = Vec::new();
@@ -51,11 +51,11 @@ pub fn render(
         let default = if is_active { " • ACTIVE" } else { "" };
         let style = if i == selected {
             Style::default()
-                .fg(theme::CYAN)
-                .bg(theme::PANEL_ALT)
+                .fg(theme::palette().accent)
+                .bg(theme::palette().surface_alt)
                 .add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(theme::TEXT)
+            Style::default().fg(theme::palette().text)
         };
         items.push(ListItem::new(vec![
             Line::from(Span::styled(
@@ -80,7 +80,7 @@ pub fn render(
         .title(" Actions & Status ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let detail_inner = detail.inner(columns[1]);
     frame.render_widget(detail, columns[1]);
     let provider_info = store
@@ -103,7 +103,7 @@ pub fn render(
         .unwrap_or_else(|| "Select or add a provider.".into());
     frame.render_widget(
         Paragraph::new(vec![
-            Line::from(Span::styled(provider_info, theme::TEXT)),
+            Line::from(Span::styled(provider_info, theme::palette().text)),
             Line::from(""),
             Line::from(Span::styled(status, theme::accent())),
             Line::from(""),

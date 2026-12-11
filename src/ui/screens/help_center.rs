@@ -22,7 +22,7 @@ pub fn render(
         .title(" Help Topics ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(columns[0]);
     frame.render_widget(left, columns[0]);
     let items: Vec<ListItem> = results
@@ -42,8 +42,8 @@ pub fn render(
         List::new(items)
             .highlight_style(
                 Style::default()
-                    .fg(theme::CYAN)
-                    .bg(theme::PANEL_ALT)
+                    .fg(theme::palette().accent)
+                    .bg(theme::palette().surface_alt)
                     .add_modifier(Modifier::BOLD),
             )
             .highlight_symbol("› "),
@@ -55,7 +55,7 @@ pub fn render(
         .title(" Article ".to_string())
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(columns[1]);
     frame.render_widget(right, columns[1]);
     if let Some(article) = results.get(selected) {

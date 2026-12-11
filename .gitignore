@@ -1,3 +1,15 @@
 target/
 *.sqlite
 *.sqlite-*
+
+*.log
+
+
+*.tmp
+
+
+
+*.swp
+
+*.swo
+

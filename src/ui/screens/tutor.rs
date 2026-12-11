@@ -39,7 +39,7 @@ pub fn render(
         })
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let li = left.inner(cols[0]);
     frame.render_widget(left, cols[0]);
     let items: Vec<ListItem> = store
@@ -57,7 +57,7 @@ pub fn render(
                 &c.title,
                 if i == selected {
                     Style::default()
-                        .fg(theme::CYAN)
+                        .fg(theme::palette().accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
                     theme::muted()
@@ -71,7 +71,7 @@ pub fn render(
         .title(" AI Tutor ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let ri = right.inner(cols[1]);
     frame.render_widget(right, cols[1]);
     let vertical = Layout::default()
@@ -106,9 +106,9 @@ pub fn render(
     let mut lines = Vec::new();
     for message in draft_messages {
         let (prefix, color) = if message.role == "user" {
-            ("YOU", theme::CYAN)
+            ("YOU", theme::palette().accent)
         } else {
-            ("ASSISTANT", theme::PURPLE)
+            ("ASSISTANT", theme::palette().secondary)
         };
         lines.push(Line::from(Span::styled(
             format!(
@@ -154,7 +154,7 @@ pub fn render(
     let input_block = Block::default()
         .title(input_title)
         .borders(Borders::TOP)
-        .border_style(Style::default().fg(theme::BORDER));
+        .border_style(Style::default().fg(theme::palette().border));
     let ii = input_block.inner(vertical[2]);
     frame.render_widget(input_block, vertical[2]);
     let il = Layout::default()

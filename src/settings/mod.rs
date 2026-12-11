@@ -18,7 +18,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             user_name: "Learner".into(),
-            theme: "Fanger Dark".into(),
+            theme: "Fanger Pro".into(),
             mouse_enabled: true,
             bracketed_paste: true,
             notifications: true,
@@ -76,7 +76,9 @@ impl Settings {
         if self.user_name.chars().count() > 80 {
             return Err("Display name cannot exceed 80 characters".into());
         }
-        if !matches!(self.theme.as_str(), "Fanger Dark" | "Fanger Light") {
+        if !crate::theme::built_in_names().contains(&self.theme.as_str())
+            && self.theme != "Fanger Dark"
+        {
             return Err("Unsupported theme".into());
         }
         if !(1..=10_000).contains(&self.max_history) {

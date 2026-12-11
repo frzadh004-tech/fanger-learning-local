@@ -21,19 +21,38 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, database: &Database) {
         }
     };
 
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .margin(1)
-        .constraints([
-            Constraint::Length(8),
-            Constraint::Length(5),
-            Constraint::Min(8),
-        ])
-        .split(area);
-    let top = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
-        .split(sections[0]);
+    let mobile = area.width < 70;
+    let sections = if mobile {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(7),
+                Constraint::Length(5),
+                Constraint::Min(5),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .margin(1)
+            .constraints([
+                Constraint::Length(8),
+                Constraint::Length(5),
+                Constraint::Min(8),
+            ])
+            .split(area)
+    };
+    let top = if mobile {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(sections[0])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(66), Constraint::Percentage(34)])
+            .split(sections[0])
+    };
     let continue_panel = components::panel("Continue Learning", top[0]);
     let continue_inner = continue_panel.inner(top[0]);
     frame.render_widget(continue_panel, top[0]);
@@ -76,10 +95,17 @@ pub fn render(frame: &mut ratatui::Frame, area: Rect, database: &Database) {
         counts_inner,
     );
 
-    let active_courses = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
-        .split(sections[1]);
+    let active_courses = if mobile {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(sections[1])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(58), Constraint::Percentage(42)])
+            .split(sections[1])
+    };
     let course_panel = components::panel("Active Courses", active_courses[0]);
     let course_inner = course_panel.inner(active_courses[0]);
     frame.render_widget(course_panel, active_courses[0]);
