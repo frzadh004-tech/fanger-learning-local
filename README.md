@@ -184,20 +184,72 @@ named by `provider.api_key_env` to leave demo mode. Project-local shell input
 (`! command`) requires an explicit one-time approval and is disabled in Plan
 mode. File operations are confined to the opened project root.
 
-Current scope: the connected provider streams chat responses, while project
-inspection is available through the file tree and explicit `@path` references.
-The model-driven function/tool-call loop and approval flow for AI-proposed edits
-are not wired yet; Build mode does not silently let the model modify files.
-The file editor is opt-in and its accepted saves can be undone. Slash commands
-are submitted with Enter (there is not yet a live slash autocomplete), and the
-theme command cycles or selects a named theme rather than previewing themes in
-a live palette.
+The Python assistant has separate Build, Tutor, and Chat sessions. `Ctrl+A`
+cycles agents; `/agent build`, `/agent tutor`, and `/agent chat` select one
+directly. Build is the only agent with project tools. Chat can include an
+explicit `@path` in a prompt; Tutor receives course data only. Build/Plan
+switching, project analysis, shell commands, editing, export, and project setup
+are restricted to Build. Plan offers read-only model tools; proposed writes and
+shell commands require explicit approval before execution.
+
+The default provider profile is OpenAI-compatible. Its settings live in
+`~/.config/fanger/config.toml`; secrets are read from the environment, not the
+config file. For example, to add a local OpenAI-compatible endpoint, edit the
+generated config:
+
+```toml
+active_provider = "local"
+
+[providers.local]
+base_url = "http://127.0.0.1:1234/v1"
+api_key_env = "FANGER_LOCAL_API_KEY"
+default_model = "your-model-id"
+timeout = 60
+```
+
+Set the matching environment variable before launching, even if the local
+server accepts a placeholder key:
+
+```sh
+export FANGER_LOCAL_API_KEY=local
+python -m fanger
+```
+
+Use `/provider` to cycle configured profiles, `/provider local` to select one,
+`/probe` to test the active endpoint and discover models, and `/models` to pick
+a model. Without the active profile's key, deterministic offline demo
+responses are used. The demo mode does not contact a provider or modify files.
+
+Tutor courses and progress are stored in a separate versioned SQLite database
+under Fanger's user data directory; the Rust Academy database and schema are
+unchanged. The Python tutor currently supports course/lesson records, lesson
+selection, teaching-stage progression, self-reported assessments, progress,
+and a basic spaced-review queue. Tutor can run manually authored micro-quizzes
+with a separately stored answer key and exact normalized matching. It does not
+yet provide generated course outlines, validated lesson content, automatically
+generated quizzes, semantic grading, remediation, exams, export, or complete
+demo workflows. Treat self-reported scores as learner input, not verified
+grading.
+In Tutor, define a question with `/quiz new <question> => <answer> | <accepted
+answer>` and run it with `/quiz`; the answer is not added to chat context.
+
+Project tree, glob, grep, and indexing honor `.gitignore`; sensitive
+environment files are excluded from AI context. Prompt history is atomically
+stored, deduplicated, bounded to 500 prompts, and includes submitted slash and
+shell input. Sessions are persisted separately per agent. Provider calls
+support streamed text and native function/tool calls where the provider
+supports them; unsupported providers currently have no text-based tool-call
+fallback. The project index is bounded but does not yet cache incrementally.
 
 Useful Python assistant shortcuts: `Ctrl+P` opens commands, `Ctrl+N` starts a
-session, `Ctrl+B` toggles context, `Ctrl+T` toggles the file tree, `Tab` toggles
-Build/Plan, `Ctrl+J` inserts a newline, and `Esc` cancels generation. Slash
-commands include `/new`, `/sessions`, `/models`, `/theme`, `/lang`, `/mode`,
-`/undo`, `/share`, `/init`, `/help`, and `/exit`.
+session, `Ctrl+R` searches prompt history, `Ctrl+A` cycles agents, `Ctrl+B`
+toggles context, `Ctrl+T` toggles the Build file tree, `Tab` toggles Build/Plan
+or completes a slash command, `Ctrl+J` inserts a newline, and `Esc` cancels
+generation or closes a dialog. Slash commands include `/new`,
+`/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`, `/course`,
+`/lessons`, `/lesson`, `/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
+`/analyze`, `/review-ui`, `/theme`, `/lang`, `/mode`, `/undo`, `/share`, `/init`,
+`/help`, and `/exit`.
 
 Run Python tests with:
 

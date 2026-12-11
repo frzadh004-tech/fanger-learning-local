@@ -19,7 +19,13 @@ class MessageView(Vertical):
         self.language = language
 
     def compose(self) -> ComposeResult:
-        label = t("session.you", self.language) if self.message.role == "user" else t("session.assistant", self.language)
+        label = (
+            t("session.you", self.language)
+            if self.message.role == "user"
+            else t("session.tool", self.language)
+            if self.message.role == "tool"
+            else t("session.assistant", self.language)
+        )
         yield Horizontal(Static("▌", classes="message-bar"), Static(f"[b]{label}[/b]", classes="message-label"))
         if self.message.kind == "tool":
             yield Static(self.message.content, classes="tool-line")

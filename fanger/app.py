@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
-import shlex
+import sqlite3
 import time
 from pathlib import Path
 
+import httpx
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -17,20 +19,31 @@ from textual.theme import Theme
 from textual.widgets import Button, DirectoryTree, Input, Label, Markdown, Static, TextArea
 
 from fanger import __version__
-from fanger.agent.client import stream_chat
+from fanger.agent.agents import AGENTS, agent_prompt
 from fanger.agent.demo_client import respond as demo_respond
 from fanger.agent.edits import AcceptedEdit, EditHistory
-from fanger.agent.prompts import system_prompt
-from fanger.agent.tools import ProjectTools
+from fanger.agent.index import ProjectIndex
+from fanger.agent.orchestrator import (
+    MAX_TOOL_ROUNDS,
+    READ_TOOL_SCHEMAS,
+    TOOL_SCHEMAS,
+    ToolExecutor,
+)
+from fanger.agent.provider import ProviderProtocolError, ToolCall, probe_provider, stream_events
+from fanger.agent.redaction import redact_secrets
+from fanger.agent.tools import ProjectTools, Proposal
 from fanger.commands.builtin_commands import SLASH_HELP
 from fanger.commands.registry import COMMANDS
 from fanger.commands.slash import parse_slash
 from fanger.config import FangerConfig
 from fanger.i18n import t
 from fanger.paths import project_history_path
+from fanger.storage.history import PromptHistoryStore
+from fanger.storage.learning import LearningStore, STAGE_TRANSITIONS
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import load_themes
 from fanger.ui.file_tree import ProjectTree
+from fanger.ui.diff_view import unified_diff
 from fanger.ui.home import HomeView
 from fanger.ui.logo import ASCII_LOGO, LOGO
 from fanger.ui.message_view import MessageView
@@ -38,8 +51,10 @@ from fanger.ui.palette import CommandPalette
 from fanger.ui.permission_dialog import PermissionDialog
 from fanger.ui.prompt_input import PromptInput, PromptSubmitted
 from fanger.ui.session import SessionView
+from fanger.ui.selection import SelectionPalette
 from fanger.ui.sidebar import Sidebar
 from fanger.ui.status_bar import StatusBar
+from fanger.ui.theme_palette import ThemePalette
 
 
 class FangerApp(App[None]):
@@ -69,6 +84,7 @@ class FangerApp(App[None]):
     .assistant-content { margin: 0 0 0 2; }
     .tool-line { color: $secondary; margin-left: 2; }
     #session-prompt { margin-top: 1; border: round $primary; background: $surface; }
+    .slash-suggestions { height: 1; color: $text-muted; }
     #status { height: 1; background: $panel; color: $text-muted; padding: 0 1; }
     .section-title { color: $primary; text-style: bold; margin-top: 1; }
     .muted { color: $text-muted; }
@@ -80,6 +96,8 @@ class FangerApp(App[None]):
     """
     BINDINGS = [
         Binding("ctrl+p", "open_palette", "Commands", priority=True),
+        Binding("ctrl+r", "search_history", "Search history", priority=True),
+        Binding("ctrl+a", "cycle_agent", "Switch agent", priority=True),
         Binding("ctrl+n", "new_session", "New session", priority=True),
         Binding("ctrl+b", "toggle_sidebar", "Sidebar", priority=True),
         Binding("ctrl+t", "toggle_tree", "File tree", priority=True),
@@ -95,6 +113,7 @@ class FangerApp(App[None]):
         *,
         config: FangerConfig | None = None,
         session_store: SessionStore | None = None,
+        learning_store: LearningStore | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(**kwargs)
@@ -102,20 +121,35 @@ class FangerApp(App[None]):
         self._persist_config = config is None
         self.config = config or FangerConfig.load()
         self.themes = load_themes()
-        self.language = self.config.ui.language
+        self.language = self.config.ui.language or "en"
         self.active_theme = self.config.ui.theme if self.config.ui.theme in self.themes else "tokyonight"
         self.mode = "build"
-        self.session = Session(model=self.config.provider.default_model)
+        self.session = Session(
+            model=self.config.provider.default_model,
+            agent=self.config.ui.default_agent,
+            project_root=str(self.project_root),
+        )
         self.sessions = session_store or SessionStore()
+        self.learning = learning_store or LearningStore()
         self.sessions.save(self.session)
         self.sidebar_visible = True
         self.tree_visible = True
         self.demo = not bool(os.environ.get(self.config.provider.api_key_env))
         self.run_task: asyncio.Task[None] | None = None
         self.edit_history = EditHistory()
+        self.approved_session_edits: set[str] = set()
         self.quit_pressed_at = 0.0
-        self.prompt_history: list[str] = self._load_history()
+        self.history_store = PromptHistoryStore(project_history_path(self.project_root))
+        try:
+            self.prompt_history = self._load_history()
+            self.history_load_error = ""
+        except (OSError, ValueError) as error:
+            self.prompt_history = []
+            self.history_load_error = str(error)
         self.history_index = len(self.prompt_history)
+        self.history_draft: str | None = None
+        self.slash_candidates: dict[str, list[str]] = {}
+        self.slash_selection: dict[str, int] = {}
         self._register_themes()
         self.theme = self.active_theme
 
@@ -156,8 +190,67 @@ class FangerApp(App[None]):
 
     def on_mount(self) -> None:
         self._refresh_ui()
+
+    def action_complete_slash(self) -> None:
+        """Complete the closest registered slash command in the focused editor."""
+        editor = self.focused if isinstance(self.focused, PromptInput) else None
+        if editor is None:
+            return
+        text = editor.text.strip()
+        if not text.startswith("/") or " " in text:
+            return
+        candidates = self.slash_candidates.get(editor.id or "", [])
+        if not candidates:
+            return
+        index = self.slash_selection.get(editor.id or "", 0) % len(candidates)
+        completed = candidates[index].split()[0] + " "
+        editor.text = completed
+        editor.move_cursor((0, len(completed)))
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if event.text_area.id == "prompt":
+            target_id = "#home-slash-suggestions"
+        elif event.text_area.id == "session-prompt":
+            target_id = "#session-slash-suggestions"
+        else:
+            return
+        text = event.text_area.text.lstrip()
+        target = self.query_one(target_id, Static)
+        if not text.startswith("/"):
+            self.slash_candidates.pop(event.text_area.id or "", None)
+            self.slash_selection.pop(event.text_area.id or "", None)
+            target.update("")
+            target.add_class("hidden")
+            return
+        token = text[1:].split(maxsplit=1)[0].casefold() if text[1:].strip() else ""
+        matches = [
+            command.slash.split()[0]
+            for command in COMMANDS
+            if command.slash and command.slash.split()[0].casefold().startswith("/" + token)
+        ]
+        matches = list(dict.fromkeys(matches))[:5]
+        editor_id = event.text_area.id or ""
+        if self.slash_candidates.get(editor_id) != matches:
+            self.slash_selection[editor_id] = 0
+        self.slash_candidates[editor_id] = matches
+        selected = self.slash_selection.get(editor_id, 0)
+        target.update(
+            "  ".join(
+                f"[bold reverse]{item}[/]" if index == selected else item
+                for index, item in enumerate(matches)
+            )
+        )
+        if matches:
+            target.remove_class("hidden")
+        else:
+            target.add_class("hidden")
         self._apply_responsive_layout()
         self.query_one("#prompt", PromptInput).focus()
+        if self.history_load_error:
+            self.notify(f"Unable to load prompt history: {self.history_load_error}", severity="error")
+
+    def on_unmount(self) -> None:
+        self.learning.close()
 
     def on_resize(self, event: events.Resize) -> None:
         """Adapt side panels and home branding to the terminal width."""
@@ -167,7 +260,9 @@ class FangerApp(App[None]):
         if not self.is_mounted:
             return
         compact = self.size.width < 100
-        self.query_one("#file-tree").display = self.tree_visible and not compact
+        self.query_one("#file-tree").display = (
+            self.tree_visible and not compact and self.session.agent == "build"
+        )
         self.query_one("#sidebar").display = self.sidebar_visible and not compact
         logo = self.query_one("#logo")
         if self.size.width < 60:
@@ -177,26 +272,65 @@ class FangerApp(App[None]):
         logo.styles.height = 1 if self.size.width < 60 else 6
 
     def _refresh_ui(self) -> None:
-        provider = f"{self.config.provider.default_model} · {self.config.provider.api_key_env}"
-        mode = t(f"home.mode.{self.mode}", self.language)
+        provider = (
+            f"{self.config.active_provider} · {self.config.provider.default_model} · "
+            f"{self.config.provider.api_key_env}"
+        )
+        mode = (
+            t(f"home.mode.{self.mode}", self.language)
+            if self.session.agent == "build"
+            else t(f"agent.{self.session.agent}", self.language)
+        )
+        agent = t(f"agent.{self.session.agent}", self.language)
         self.query_one("#tagline", Static).update(t("home.tagline", self.language))
-        self.query_one("#prompt", PromptInput).placeholder = t("home.placeholder", self.language)
+        placeholder = (
+            t("home.placeholder.tutor", self.language)
+            if self.session.agent == "tutor"
+            else t("home.placeholder", self.language)
+        )
+        for widget_id in ("#prompt", "#session-prompt"):
+            self.query_one(widget_id, PromptInput).placeholder = placeholder
         self.query_one("#topbar", Static).update(
-            f"[b]FANGER[/b]  /  {self.session.title}   "
+            f"[b]FANGER[/b]  /  {agent}  /  {self.session.title}   "
             f"{'[bold yellow]DEMO[/]' if self.demo else '[green]● CONNECTED[/]'}"
         )
         self.query_one("#home-meta", Static).update(
             f"{mode}  ·  {provider}"
         )
-        tips = [t("home.tip.palette", self.language), t("home.tip.files", self.language), t("home.tip.mode", self.language)]
+        tips = [t("home.tip.palette", self.language)]
+        if self.session.agent != "tutor":
+            tips.append(t("home.tip.files", self.language))
+        tips.append(
+            t("home.tip.mode", self.language)
+            if self.session.agent == "build"
+            else t("home.tip.agents", self.language)
+        )
         self.query_one("#tip", Static).update("  ·  ".join(tips))
         self.query_one("#status", StatusBar).update_status(
             self.project_root, self.language, self.active_theme, mode
         )
         self.query_one("#sidebar-session", Static).update(self.session.title)
         self.query_one("#sidebar-mode", Static).update(f"Mode · {mode}")
+        self.query_one("#sidebar-agent", Static).update(f"Agent · {agent}")
         self.query_one("#sidebar-model", Static).update(f"Model · {self.session.model}")
-        border_color = self.themes[self.active_theme]["warning" if self.mode == "plan" else "primary"]
+        course_label = "No course selected"
+        if self.session.course_id:
+            try:
+                course_label = self.learning.get_course(self.session.course_id).title
+                if self.session.lesson_id:
+                    course_label += " / " + self.learning.get_lesson(self.session.lesson_id).title
+            except KeyError:
+                course_label = "Selected course is unavailable"
+        self.query_one("#sidebar-course", Static).update(f"Course · {course_label}")
+        changed_files = (
+            "\n".join(Path(path).name for path in self.edit_history.paths)
+            if self.session.agent == "build"
+            else t("nav.no_changes", self.language)
+        )
+        self.query_one("#changed-files", Static).update(changed_files)
+        border_color = self.themes[self.active_theme][
+            "warning" if self.session.agent == "build" and self.mode == "plan" else "primary"
+        ]
         for widget_id in ("#prompt", "#session-prompt"):
             widget = self.query_one(widget_id, PromptInput)
             widget.styles.border = ("round", border_color)
@@ -211,7 +345,19 @@ class FangerApp(App[None]):
 
     def action_new_session(self) -> None:
         """Start a fresh conversation."""
-        self.session = Session(model=self.config.provider.default_model)
+        self.session = Session(
+            model=self.config.provider.default_model,
+            agent=self.session.agent,
+            course_id=self.session.course_id if self.session.agent == "tutor" else None,
+            lesson_id=self.session.lesson_id if self.session.agent == "tutor" else None,
+            project_root=str(self.project_root),
+        )
+        if self.session.agent == "tutor" and self.session.course_id and self.session.lesson_id:
+            self.learning.start_tutor_session(
+                self.session.id,
+                self.session.course_id,
+                self.session.lesson_id,
+            )
         self.sessions.save(self.session)
         self.query_one("#home").remove_class("hidden")
         self.query_one("#session-view").add_class("hidden")
@@ -226,30 +372,127 @@ class FangerApp(App[None]):
 
     def action_toggle_tree(self) -> None:
         """Toggle the project file tree."""
+        if self.session.agent != "build":
+            self.notify("The file tree is available only in the Build agent", severity="warning")
+            return
         self.tree_visible = not self.tree_visible
         self.query_one("#file-tree").display = self.tree_visible
 
     def action_toggle_mode(self) -> None:
         """Toggle between permissioned Build and read-only Plan modes."""
+        if isinstance(self.focused, PromptInput) and self.focused.text.startswith("/"):
+            self.action_complete_slash()
+            return
+        if self.session.agent != "build":
+            self.notify("Build/Plan mode is available only in the Build agent", severity="information")
+            return
         self.mode = "plan" if self.mode == "build" else "build"
         self.session.mode = self.mode
         self._refresh_ui()
 
+    def action_cycle_agent(self) -> None:
+        """Cycle agents in the documented build, tutor, chat order."""
+        agents = list(AGENTS)
+        current = agents.index(self.session.agent)
+        self._switch_agent(agents[(current + 1) % len(agents)])
+
+    def action_search_history(self) -> None:
+        """Search submitted prompt history without replacing the editor draft."""
+        self.push_screen(
+            InputModal(t("history.search", self.language)),
+            self._filter_prompt_history,
+        )
+
+    def _filter_prompt_history(self, query: str | None) -> None:
+        needle = (query or "").strip().casefold()
+        if not needle:
+            return
+        matches = [
+            item
+            for item in reversed(self.prompt_history)
+            if needle in item.casefold()
+        ]
+        if not matches:
+            self.notify(t("history.no_matches", self.language), severity="warning")
+            return
+        self.push_screen(
+            SelectionPalette(
+                t("history.results", self.language),
+                [(item, item.replace("\n", " ")[:100]) for item in matches],
+                t("palette.placeholder", self.language),
+            ),
+            self._restore_prompt_history,
+        )
+
+    def _restore_prompt_history(self, value: str | None) -> None:
+        if value is None:
+            return
+        editor = (
+            self.focused
+            if isinstance(self.focused, PromptInput)
+            else self.query_one("#prompt", PromptInput)
+        )
+        editor.text = value
+        lines = value.splitlines() or [""]
+        editor.move_cursor((len(lines) - 1, len(lines[-1])))
+        editor.focus()
+
     def action_history_up(self) -> None:
         """Recall the previous project prompt."""
+        if self._move_slash_selection(-1):
+            return
         if not self.prompt_history:
             return
-        self.history_index = max(0, self.history_index - 1)
         editor = self.focused if isinstance(self.focused, PromptInput) else self.query_one("#prompt", PromptInput)
+        if self.history_index == len(self.prompt_history):
+            self.history_draft = editor.text
+        self.history_index = max(0, self.history_index - 1)
         editor.text = self.prompt_history[self.history_index]
 
     def action_history_down(self) -> None:
         """Move forward through saved prompt history."""
+        if self._move_slash_selection(1):
+            return
         if not self.prompt_history:
             return
         self.history_index = min(len(self.prompt_history), self.history_index + 1)
         editor = self.focused if isinstance(self.focused, PromptInput) else self.query_one("#prompt", PromptInput)
-        editor.text = self.prompt_history[self.history_index] if self.history_index < len(self.prompt_history) else ""
+        if self.history_index < len(self.prompt_history):
+            editor.text = self.prompt_history[self.history_index]
+        else:
+            editor.text = self.history_draft or ""
+            self.history_draft = None
+
+    def _move_slash_selection(self, step: int) -> bool:
+        editor = self.focused if isinstance(self.focused, PromptInput) else None
+        if (
+            editor is None
+            or self.history_index != len(self.prompt_history)
+            or not editor.text.lstrip().startswith("/")
+            or " " in editor.text.strip()
+        ):
+            return False
+        candidates = self.slash_candidates.get(editor.id or "", [])
+        if not candidates:
+            return False
+        editor_id = editor.id or ""
+        self.slash_selection[editor_id] = (
+            self.slash_selection.get(editor_id, 0) + step
+        ) % len(candidates)
+        target_id = (
+            "#home-slash-suggestions"
+            if editor.id == "prompt"
+            else "#session-slash-suggestions"
+        )
+        target = self.query_one(target_id, Static)
+        selected = self.slash_selection[editor_id]
+        target.update(
+            "  ".join(
+                f"[bold reverse]{item}[/]" if index == selected else item
+                for index, item in enumerate(candidates)
+            )
+        )
+        return True
 
     def action_cancel_or_back(self) -> None:
         """Cancel current generation or dismiss the active modal."""
@@ -257,6 +500,8 @@ class FangerApp(App[None]):
             self.run_task.cancel()
             self.notify("Generation cancelled")
         elif len(self.screen_stack) > 1:
+            if isinstance(self.screen, ThemePalette):
+                self.theme = self.active_theme
             self.pop_screen()
 
     def action_quit_twice(self) -> None:
@@ -270,6 +515,9 @@ class FangerApp(App[None]):
 
     def action_save_file(self) -> None:
         """Save the focused file editor when available."""
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("File editing is available only in Build mode", severity="warning")
+            return
         if not self.screen.query("#file-content"):
             return
         viewer = self.screen.query_one("#file-content", TextArea)
@@ -291,16 +539,23 @@ class FangerApp(App[None]):
         if isinstance(editor, PromptInput):
             editor.text = ""
         command = parse_slash(event.value)
+        self._record_prompt_history(event.value)
         if command:
             self._run_slash(command.name, command.argument)
             return
         if event.value.startswith("!"):
+            if self.session.agent != "build":
+                self.notify(
+                    "Shell commands are available only in the Build agent",
+                    severity="warning",
+                )
+                return
             await self._run_user_shell(event.value[1:].strip())
             return
         prompt = event.value
         references: list[str] = []
-        tools = ProjectTools(self.project_root)
-        for token in prompt.split():
+        tools = ProjectTools(self.project_root) if self.session.agent in {"build", "chat"} else None
+        for token in prompt.split() if tools is not None else ():
             if not token.startswith("@") or len(token) < 2:
                 continue
             try:
@@ -315,15 +570,15 @@ class FangerApp(App[None]):
             prompt = f"{prompt}\n\nProject file context:\n" + "\n\n".join(references)
         await self._send_prompt(event.value, prompt)
 
-    async def _send_prompt(self, prompt: str, agent_prompt: str | None = None) -> None:
+    async def _send_prompt(
+        self,
+        prompt: str,
+        agent_prompt: str | None = None,
+        *,
+        allow_tools: bool = True,
+    ) -> None:
         if not prompt.strip():
             return
-        self.prompt_history.append(prompt)
-        self.history_index = len(self.prompt_history)
-        project_history_path(self.project_root).parent.mkdir(parents=True, exist_ok=True)
-        project_history_path(self.project_root).write_text(
-            __import__("json").dumps(self.prompt_history[-200:], ensure_ascii=False), encoding="utf-8"
-        )
         if not self.session.messages:
             self.session.title = prompt[:48].strip()
             self.query_one("#home").add_class("hidden")
@@ -340,51 +595,308 @@ class FangerApp(App[None]):
         self.sessions.save(self.session)
         self._refresh_ui()
         self.run_task = asyncio.create_task(
-            self._stream_answer(agent_prompt or prompt, assistant, assistant_view)
+            self._stream_answer(agent_prompt or prompt, assistant, assistant_view, allow_tools)
         )
 
-    async def _stream_answer(self, prompt: str, message: Message, view: MessageView) -> None:
+    def _record_prompt_history(self, prompt: str) -> None:
+        try:
+            self.prompt_history = self.history_store.append(self.prompt_history, prompt)
+        except OSError as error:
+            self.notify(f"Unable to save prompt history: {error}", severity="error")
+            self.prompt_history = [item for item in self.prompt_history if item != prompt]
+            self.prompt_history = (self.prompt_history + [prompt])[-PromptHistoryStore.LIMIT :]
+        self.history_index = len(self.prompt_history)
+        self.history_draft = None
+
+    async def _stream_answer(
+        self,
+        prompt: str,
+        message: Message,
+        view: MessageView,
+        allow_tools: bool = True,
+    ) -> None:
+        api_key = ""
+        current_message, current_view = message, view
+        loop = asyncio.get_running_loop()
+        last_render = last_save = loop.time()
+
+        def append_text(text: str) -> None:
+            nonlocal last_render, last_save
+            current_message.content += text
+            now = loop.time()
+            if now - last_render >= 0.08:
+                current_view.query_one(Markdown).update(current_message.content)
+                self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
+                last_render = now
+            if now - last_save >= 0.5:
+                self.sessions.save(self.session)
+                last_save = now
+
         try:
             if self.demo:
-                stream = demo_respond(prompt)
+                async for chunk in demo_respond(
+                    prompt,
+                    agent=self.session.agent,
+                    tutor_context=self._tutor_context(),
+                ):
+                    append_text(chunk)
             else:
                 api_key = os.environ.get(self.config.provider.api_key_env, "")
-                history = [{"role": "system", "content": system_prompt(self.project_root, self.mode)}]
-                history.extend({"role": item.role, "content": item.content} for item in self.session.messages[:-1] if item.role in {"user", "assistant"})
-                stream = stream_chat(
-                    self.config.provider.base_url,
-                    api_key,
-                    self.session.model,
-                    history,
-                    self.config.provider.timeout,
+                if not api_key:
+                    raise RuntimeError(
+                        f"Environment variable {self.config.provider.api_key_env} is not set"
+                    )
+                provider_messages: list[dict[str, object]] = [
+                    {
+                        "role": "system",
+                        "content": agent_prompt(
+                            self.project_root,
+                            self.mode,
+                            self.session.agent,
+                            self._tutor_context(),
+                        ),
+                    }
+                ]
+                provider_messages.extend(
+                    provider_message
+                    for item in self.session.messages[:-2]
+                    if (provider_message := self._provider_message(item)) is not None
                 )
-            async for chunk in stream:
-                message.content += chunk
-                markdown = view.query_one(Markdown)
-                markdown.update(message.content)
-                self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
+                provider_messages.append({"role": "user", "content": prompt})
+                tools_allowed = (
+                    allow_tools
+                    and AGENTS[self.session.agent].tool_access
+                    and self.config.provider.supports_tools is not False
+                )
+                offered_tools = (
+                    TOOL_SCHEMAS if self.mode == "build" else READ_TOOL_SCHEMAS
+                )
+                executor = ToolExecutor(self.project_root)
+                for round_number in range(MAX_TOOL_ROUNDS):
+                    calls: list[ToolCall] = []
+                    async for event in stream_events(
+                        self.config.provider.base_url,
+                        api_key,
+                        self.session.model,
+                        provider_messages,
+                        self.config.provider.timeout,
+                        tools=offered_tools if tools_allowed else None,
+                    ):
+                        if event.kind == "text":
+                            append_text(event.text)
+                        elif event.kind == "tool_call" and event.tool_call is not None:
+                            calls.append(event.tool_call)
+                    if not calls:
+                        break
+                    current_message.kind = "tool_calls"
+                    current_message.details = json.dumps(
+                        [
+                            {
+                                "id": call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": call.name,
+                                    "arguments": call.arguments,
+                                },
+                            }
+                            for call in calls
+                        ],
+                        ensure_ascii=False,
+                    )
+                    provider_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": current_message.content,
+                            "tool_calls": json.loads(current_message.details),
+                        }
+                    )
+                    was_cancelled = False
+                    for call in calls:
+                        if was_cancelled:
+                            result = "Cancelled; no action was taken."
+                            tool_message = Message(
+                                "tool",
+                                f"{call.name}: {result}",
+                                kind="tool",
+                                details=call.id,
+                            )
+                            self.session.messages.append(tool_message)
+                            await self.query_one("#messages", VerticalScroll).mount(
+                                MessageView(tool_message, self.language, classes="message")
+                            )
+                            provider_messages.append(
+                                {
+                                    "role": "tool",
+                                    "tool_call_id": call.id,
+                                    "content": result,
+                                }
+                            )
+                            continue
+                        try:
+                            prepared = executor.prepare(call.name, call.arguments, self.mode)
+                            result = (
+                                await self._approve_tool(executor, prepared)
+                                if not isinstance(prepared, str)
+                                else prepared
+                            )
+                        except (
+                            OSError,
+                            UnicodeError,
+                            ValueError,
+                            httpx.HTTPError,
+                            TimeoutError,
+                        ) as error:
+                            result = f"Tool failed: {redact_secrets(str(error), [api_key])}"
+                            self.notify(result, severity="error")
+                        except asyncio.CancelledError:
+                            result = "Cancelled; no action was taken."
+                            was_cancelled = True
+                        tool_message = Message(
+                            "tool",
+                            f"{call.name}: {result}",
+                            kind="tool",
+                            details=call.id,
+                        )
+                        self.session.messages.append(tool_message)
+                        tool_view = MessageView(tool_message, self.language, classes="message")
+                        await self.query_one("#messages", VerticalScroll).mount(tool_view)
+                        provider_messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": result,
+                            }
+                        )
+                    if was_cancelled:
+                        raise asyncio.CancelledError
+                    if round_number + 1 == MAX_TOOL_ROUNDS:
+                        current_message.content += (
+                            "\n\nTool-call limit reached; submit a follow-up to continue."
+                        )
+                        current_view.query_one(Markdown).update(current_message.content)
+                        break
+                    current_message = Message("assistant", "")
+                    self.session.messages.append(current_message)
+                    current_view = MessageView(
+                        current_message, self.language, classes="message"
+                    )
+                    await self.query_one("#messages", VerticalScroll).mount(current_view)
+                    self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
+            current_view.query_one(Markdown).update(current_message.content)
             self.sessions.save(self.session)
         except asyncio.CancelledError:
-            message.content += "\n\n_Generation cancelled._"
-            view.query_one(Markdown).update(message.content)
+            current_message.content += "\n\n_Generation cancelled._"
+            current_view.query_one(Markdown).update(current_message.content)
             self.sessions.save(self.session)
             raise
-        except Exception as error:
-            message.content += f"\n\nRequest failed: `{error}`"
-            view.query_one(Markdown).update(message.content)
+        except (httpx.HTTPError, ProviderProtocolError, OSError, ValueError, RuntimeError) as error:
+            current_message.content += (
+                f"\n\nRequest failed: `{redact_secrets(str(error), [api_key])}`"
+            )
+            current_view.query_one(Markdown).update(current_message.content)
             self.sessions.save(self.session)
+
+    def _provider_message(self, message: Message) -> dict[str, object] | None:
+        if message.kind == "tool_calls":
+            calls = json.loads(message.details)
+            if not isinstance(calls, list):
+                raise ValueError("Saved tool-call metadata is invalid")
+            return {"role": "assistant", "content": message.content, "tool_calls": calls}
+        if message.role == "tool":
+            if message.details:
+                return {
+                    "role": "tool",
+                    "tool_call_id": message.details,
+                    "content": message.content,
+                }
+            return None
+        if message.role in {"user", "assistant"}:
+            return {"role": message.role, "content": message.content}
+        return None
+
+    async def _approve_tool(self, executor: ToolExecutor, proposal: Proposal) -> str:
+        if self.session.agent != "build" or self.mode != "build":
+            return "Rejected because Build mode is no longer active."
+        if proposal.action == "shell":
+            decision = await self._ask_permission(
+                PermissionDialog(
+                    f"$ {proposal.after}",
+                    self.language,
+                    allow_session_edit=False,
+                )
+            )
+            if decision != "allow":
+                return "Rejected by user."
+            if self.session.agent != "build" or self.mode != "build":
+                return "Rejected because Build mode is no longer active."
+            output = await executor.run_shell(proposal)
+            return f"Approved shell command completed:\n{output}"
+        if proposal.path is None:
+            raise ValueError("File proposal has no target path")
+        relative = proposal.path.relative_to(self.project_root).as_posix()
+        diff = unified_diff(relative, proposal.before or "", proposal.after)
+        if proposal.before is None:
+            diff = f"New file: {relative}\n{diff}"
+        if proposal.warning:
+            diff = f"Warning: {proposal.warning}\n\n{diff}"
+        if len(diff) > 20_000:
+            diff = diff[:20_000] + "\n[Diff preview truncated]"
+        approved = self.session.id in self.approved_session_edits
+        if not approved:
+            decision = await self._ask_permission(PermissionDialog(diff, self.language))
+            if decision not in {"allow", "allow-session"}:
+                return "Rejected by user; no file changes were made."
+            if decision == "allow-session":
+                self.approved_session_edits.add(self.session.id)
+        if self.session.agent != "build" or self.mode != "build":
+            return "Rejected because Build mode is no longer active."
+        executor.commit(proposal)
+        self.edit_history.record(AcceptedEdit(proposal.path, proposal.before, proposal.after))
+        changed = "\n".join(Path(path).name for path in self.edit_history.paths) or "No accepted changes"
+        self.query_one("#changed-files", Static).update(changed)
+        return f"Approved and applied changes to {relative}."
+
+    async def _ask_permission(self, screen: PermissionDialog) -> str | None:
+        """Await a modal decision without requiring a Textual worker context."""
+        future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
+
+        def finish(result: str | None) -> None:
+            if not future.done():
+                future.set_result(result)
+
+        self.push_screen(screen, finish)
+        try:
+            return await future
+        except asyncio.CancelledError:
+            if self.screen is screen:
+                self.pop_screen()
+            raise
 
     def _run_slash(self, name: str, argument: str) -> None:
         handlers = {
             "new": lambda: self.action_new_session(),
             "sessions": lambda: self._switch_session(),
             "models": lambda: self._choose_model(),
-            "theme": lambda: self._switch_theme(argument),
+            "provider": lambda: self._switch_provider(argument),
+            "agent": lambda: self._switch_agent(argument),
+            "probe": lambda: asyncio.create_task(self._probe_provider()),
+            "courses": self._choose_course,
+            "course": lambda: self._course_command(argument),
+            "lessons": self._choose_lesson,
+            "lesson": lambda: self._lesson_command(argument),
+            "progress": self._show_progress,
+            "assess": lambda: self._record_assessment(argument),
+            "stage": lambda: self._advance_stage(argument),
+            "quiz": lambda: self._quiz_command(argument),
+            "review": self._review_queue,
+            "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
+            "review-ui": lambda: asyncio.create_task(self._run_project_action("review-ui")),
+            "theme": lambda: self._switch_theme(argument) if argument else self._open_theme_palette(),
             "lang": lambda: self._switch_language(argument),
             "mode": lambda: self._set_mode(argument),
             "undo": lambda: self._undo_last(),
-            "share": lambda: self._share(),
-            "init": lambda: self._init_memory(),
+            "share": lambda: asyncio.create_task(self._share()),
+            "init": lambda: asyncio.create_task(self._init_memory()),
             "help": lambda: self.notify(SLASH_HELP, title=t("help.title", self.language), timeout=12),
             "exit": lambda: self.action_quit_twice(),
         }
@@ -404,15 +916,25 @@ class FangerApp(App[None]):
             "tree": self.action_toggle_tree,
             "edit-file": self._enable_file_edit,
             "mode": self.action_toggle_mode,
-            "theme": lambda: self._switch_theme(""),
+            "theme": self._open_theme_palette,
             "language": lambda: self._switch_language(""),
             "sessions": self._switch_session,
             "model": self._choose_model,
+            "provider": lambda: self._switch_provider(""),
+            "agent": lambda: self._switch_agent(""),
+            "probe": lambda: asyncio.create_task(self._probe_provider()),
+            "courses": self._choose_course,
+            "lessons": self._choose_lesson,
+            "progress": self._show_progress,
+            "quiz": lambda: self._quiz_command(""),
+            "review": self._review_queue,
+            "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
+            "review-ui": lambda: asyncio.create_task(self._run_project_action("review-ui")),
             "rename": self._rename_session,
             "delete": self._delete_session,
             "undo": self._undo_last,
-            "share": self._share,
-            "init": self._init_memory,
+            "share": lambda: asyncio.create_task(self._share()),
+            "init": lambda: asyncio.create_task(self._init_memory()),
             "help": lambda: self.notify(SLASH_HELP, title=t("help.title", self.language), timeout=12),
             "quit": self.action_quit_twice,
         }
@@ -432,6 +954,454 @@ class FangerApp(App[None]):
         self._refresh_ui()
         self._save_config()
 
+    def _open_theme_palette(self) -> None:
+        self.push_screen(
+            ThemePalette(
+                sorted(self.themes),
+                self.language,
+                lambda name: setattr(self, "theme", name),
+            ),
+            self._theme_selected,
+        )
+
+    def _theme_selected(self, name: str | None) -> None:
+        if name not in self.themes:
+            self.theme = self.active_theme
+            return
+        self.active_theme = name
+        self.config.ui.theme = name
+        self.theme = name
+        self._refresh_ui()
+        self._save_config()
+
+    def _switch_provider(self, name: str) -> None:
+        profiles = self.config.providers
+        if not profiles:
+            self.notify("No provider profiles are configured", severity="error")
+            return
+        if name in profiles:
+            selected = name
+        else:
+            names = sorted(profiles)
+            index = names.index(self.config.active_provider)
+            selected = names[(index + 1) % len(names)]
+        self.config.select_provider(selected)
+        available_models = self.config.provider.models or self.config.models
+        if self.session.model not in available_models:
+            self.session.model = self.config.provider.default_model
+        self.demo = not bool(os.environ.get(self.config.provider.api_key_env))
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self._save_config()
+
+    def _switch_agent(self, name: str) -> None:
+        if name not in AGENTS:
+            if name:
+                available = ", ".join(sorted(AGENTS))
+                self.notify(f"Unknown agent {name!r}; choose {available}", severity="error")
+                return
+            names = list(AGENTS)
+            name = names[(names.index(self.session.agent) + 1) % len(names)]
+        if name == self.session.agent:
+            return
+        if self.run_task is not None and not self.run_task.done():
+            self.notify("Wait for the current response to finish before switching agents", severity="warning")
+            return
+        available = self.sessions.all(str(self.project_root))
+        existing = next(
+            (session for session in available if session.agent == name and session.id != self.session.id),
+            None,
+        )
+        if existing is not None:
+            self.session = existing
+        else:
+            self.session = Session(
+                model=self.config.provider.default_model,
+                mode=self.mode,
+                agent=name,
+                project_root=str(self.project_root),
+                course_id=self.session.course_id if name == "tutor" else None,
+                lesson_id=self.session.lesson_id if name == "tutor" else None,
+            )
+        self.mode = self.session.mode
+        self.config.ui.default_agent = self.session.agent
+        self._save_config()
+        if self.session.agent == "tutor" and self.session.course_id and self.session.lesson_id:
+            self.learning.start_tutor_session(
+                self.session.id,
+                self.session.course_id,
+                self.session.lesson_id,
+            )
+        self.sessions.save(self.session)
+        self._apply_responsive_layout()
+        asyncio.create_task(self._restore_session_view())
+        self._refresh_ui()
+
+    def _course_command(self, argument: str) -> None:
+        command, _, title = argument.partition(" ")
+        if command.strip().lower() == "new":
+            if title.strip():
+                self._create_course(title.strip())
+            else:
+                self.push_screen(InputModal(t("tutor.course.title", self.language)), self._course_created)
+            return
+        self._choose_course()
+
+    def _create_course(self, title: str) -> None:
+        try:
+            course = self.learning.create_course(
+                title,
+                language=self.language,
+                difficulty="beginner",
+            )
+        except (ValueError, sqlite3.Error) as error:
+            self.notify(f"Unable to create course: {error}", severity="error")
+            return
+        self.session.course_id = course.id
+        self.session.lesson_id = None
+        self.session.agent = "tutor"
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self.notify(t("tutor.course.created", self.language, title=course.title))
+
+    def _course_created(self, title: str | None) -> None:
+        if title:
+            self._create_course(title)
+
+    def _choose_course(self) -> None:
+        courses = self.learning.courses()
+        if not courses:
+            self.notify(t("tutor.course.empty", self.language), severity="warning")
+            return
+        choices = [(course.id, f"{course.title} · {course.difficulty}") for course in courses]
+        self.push_screen(
+            SelectionPalette(
+                t("tutor.courses", self.language),
+                choices,
+                t("palette.placeholder", self.language),
+            ),
+            self._course_selected,
+        )
+
+    def _course_selected(self, course_id: str | None) -> None:
+        if not course_id:
+            return
+        try:
+            self.learning.get_course(course_id)
+        except KeyError as error:
+            self.notify(str(error), severity="error")
+            return
+        self.session.course_id = course_id
+        self.session.lesson_id = None
+        self.session.agent = "tutor"
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self.notify(t("tutor.lesson.select_hint", self.language))
+
+    def _lesson_command(self, argument: str) -> None:
+        command, _, title = argument.partition(" ")
+        if command.strip().lower() == "new":
+            if title.strip():
+                self._create_lesson(title.strip())
+            else:
+                self.push_screen(InputModal(t("tutor.lesson.title", self.language)), self._lesson_created)
+            return
+        self._choose_lesson()
+
+    def _create_lesson(self, title: str) -> None:
+        if not self.session.course_id:
+            self.notify(t("tutor.course.required", self.language), severity="warning")
+            return
+        try:
+            lesson = self.learning.create_lesson(self.session.course_id, title)
+            self._select_lesson(lesson.id)
+        except (ValueError, KeyError, sqlite3.Error) as error:
+            self.notify(f"Unable to create lesson: {error}", severity="error")
+
+    def _lesson_created(self, title: str | None) -> None:
+        if title:
+            self._create_lesson(title)
+
+    def _choose_lesson(self) -> None:
+        if not self.session.course_id:
+            self.notify(t("tutor.course.required", self.language), severity="warning")
+            return
+        lessons = self.learning.lessons(self.session.course_id)
+        if not lessons:
+            self.notify(t("tutor.lesson.empty", self.language), severity="warning")
+            return
+        self.push_screen(
+            SelectionPalette(
+                t("tutor.lessons", self.language),
+                [(lesson.id, lesson.title) for lesson in lessons],
+                t("palette.placeholder", self.language),
+            ),
+            self._select_lesson,
+        )
+
+    def _select_lesson(self, lesson_id: str | None) -> None:
+        if not lesson_id:
+            return
+        try:
+            lesson = self.learning.get_lesson(lesson_id)
+            self.learning.start_tutor_session(self.session.id, lesson.course_id, lesson.id)
+        except (KeyError, ValueError, sqlite3.Error) as error:
+            self.notify(f"Unable to open lesson: {error}", severity="error")
+            return
+        self.session.course_id = lesson.course_id
+        self.session.lesson_id = lesson.id
+        self.session.agent = "tutor"
+        self.sessions.save(self.session)
+        self._refresh_ui()
+
+    def _record_assessment(self, value: str) -> None:
+        if not self.session.lesson_id:
+            self.notify(t("tutor.lesson.required", self.language), severity="warning")
+            return
+        try:
+            score = float(value)
+            progress = self.learning.record_assessment(self.session.lesson_id, score)
+        except (ValueError, KeyError, sqlite3.Error) as error:
+            self.notify(f"Unable to save self-assessment: {error}", severity="error")
+            return
+        self.notify(
+            t(
+                "tutor.assessment.saved",
+                self.language,
+                score=f"{score:.0%}",
+                mastery=f"{progress.mastery_score:.0%}" if progress.mastery_score is not None else "—",
+                days=progress.interval_days,
+            )
+        )
+
+    def _quiz_command(self, argument: str) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Micro-quizzes are available only in the Tutor agent", severity="warning")
+            return
+        if not self.session.lesson_id:
+            self.notify(t("tutor.lesson.required", self.language), severity="warning")
+            return
+        action, _, payload = argument.partition(" ")
+        if action.strip().lower() == "new":
+            question, divider, answers = payload.partition("=>")
+            if not divider:
+                self.notify(
+                    "/quiz new <question> => <answer> | <accepted answer>",
+                    severity="warning",
+                )
+                return
+            try:
+                quiz = self.learning.save_quiz(
+                    self.session.lesson_id,
+                    question.strip(),
+                    [answer.strip() for answer in answers.split("|")],
+                    hint="Review the lesson objective and try again.",
+                )
+            except (ValueError, KeyError, sqlite3.Error) as error:
+                self.notify(f"Unable to save micro-quiz: {error}", severity="error")
+                return
+            self.notify(t("tutor.quiz.created", self.language, question=quiz.question))
+            return
+        try:
+            quiz = self.learning.quiz_prompt(self.session.lesson_id)
+        except KeyError:
+            self.notify(t("tutor.quiz.missing", self.language), severity="warning")
+            return
+        session_id = self.session.id
+        lesson_id = self.session.lesson_id
+        self.push_screen(
+            InputModal(quiz.question),
+            lambda answer: self._grade_quiz(answer, session_id, lesson_id),
+        )
+
+    def _grade_quiz(
+        self,
+        answer: str | None,
+        session_id: str,
+        lesson_id: str,
+    ) -> None:
+        if (
+            not answer
+            or self.session.id != session_id
+            or self.session.lesson_id != lesson_id
+            or self.session.agent != "tutor"
+        ):
+            return
+        try:
+            result = self.learning.grade_quiz(self.session.id, answer)
+        except (ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
+            self.notify(f"Unable to grade micro-quiz: {error}", severity="error")
+            return
+        message = t(
+            "tutor.quiz.correct" if result.correct else "tutor.quiz.incorrect",
+            self.language,
+            hint=result.hint,
+        )
+        self.notify(message, severity="information" if result.correct else "warning")
+
+    def _advance_stage(self, value: str) -> None:
+        if not self.session.lesson_id:
+            self.notify(t("tutor.lesson.required", self.language), severity="warning")
+            return
+        try:
+            state = self.learning.tutor_session(self.session.id)
+            stage = value.strip().lower()
+            if stage == "next":
+                choices = STAGE_TRANSITIONS[state.teaching_stage]
+                if not choices:
+                    raise ValueError("This teaching session has no next stage")
+                stage = sorted(choices)[0]
+            updated = self.learning.advance_tutor_stage(self.session.id, stage)
+        except (ValueError, KeyError, sqlite3.Error) as error:
+            self.notify(f"Unable to update teaching stage: {error}", severity="error")
+            return
+        self.notify(t("tutor.stage.changed", self.language, stage=updated.teaching_stage))
+
+    def _show_progress(self) -> None:
+        if not self.session.lesson_id:
+            self.notify(t("tutor.lesson.required", self.language), severity="warning")
+            return
+        lesson = self.learning.get_lesson(self.session.lesson_id)
+        progress = self.learning.progress(lesson.id)
+        self.notify(
+            t(
+                "tutor.progress",
+                self.language,
+                lesson=lesson.title,
+                status=progress.status,
+                mastery=(
+                    f"{progress.mastery_score:.0%}"
+                    if progress.mastery_score is not None
+                    else t("tutor.progress.not_assessed", self.language)
+                ),
+                days=progress.interval_days,
+            ),
+            timeout=10,
+        )
+
+    def _review_queue(self) -> None:
+        due = self.learning.review_queue()
+        if not due:
+            self.notify(t("tutor.review.empty", self.language))
+            return
+        choices = []
+        for lesson, _ in due:
+            course = self.learning.get_course(lesson.course_id)
+            choices.append((lesson.id, f"{course.title} / {lesson.title}"))
+        self.push_screen(
+            SelectionPalette(
+                t("tutor.review.title", self.language),
+                choices,
+                t("palette.placeholder", self.language),
+            ),
+            self._select_lesson,
+        )
+
+    def _tutor_context(self) -> str:
+        if self.session.agent != "tutor" or not self.session.course_id:
+            return ""
+        course = self.learning.get_course(self.session.course_id)
+        lines = [
+            f"Course: {course.title}",
+            f"Language: {course.language}",
+            f"Difficulty: {course.difficulty}",
+        ]
+        if self.session.lesson_id:
+            lesson = self.learning.get_lesson(self.session.lesson_id)
+            progress = self.learning.progress(lesson.id)
+            lines.extend(
+                [
+                    f"Lesson: {lesson.title}",
+                    f"Objectives: {', '.join(lesson.objectives) or 'not specified'}",
+                    f"Lesson content: {lesson.content or 'not authored yet'}",
+                    f"Progress status: {progress.status}",
+                    (
+                        f"Mastery: {progress.mastery_score:.0%}"
+                        if progress.mastery_score is not None
+                        else "Mastery: not assessed"
+                    ),
+                    f"Suggested review interval: {progress.interval_days} day(s)",
+                ]
+            )
+            try:
+                state = self.learning.tutor_session(self.session.id)
+                lines.extend(
+                    [
+                        f"Teaching stage: {state.teaching_stage}",
+                        f"Current concept: {state.current_concept or 'not set'}",
+                        f"Current exercise: {state.current_exercise or 'not set'}",
+                    ]
+                )
+            except KeyError:
+                lines.append("Teaching stage: explanation")
+        return "\n".join(lines)
+
+    async def _run_project_action(self, action: str) -> None:
+        if self.session.agent != "build":
+            self.notify("Project analysis is available only in the Build agent", severity="warning")
+            return
+        try:
+            index = ProjectIndex.scan(self.project_root)
+            if action == "analyze":
+                prompt = (
+                    "Analyze this project's architecture and organization. Identify its "
+                    "main components, dependency/runtime entry points, and the most useful "
+                    "next engineering improvements. Base claims on the indexed paths and "
+                    "provided files; clearly separate evidence from assumptions."
+                )
+                context = index.summary()
+            elif action == "review-ui":
+                context = index.ui_review_context()
+                if not context:
+                    self.notify("No reviewable UI source files were found.", severity="warning")
+                    return
+                prompt = (
+                    "Review the provided UI source for usability, accessibility, responsive "
+                    "behavior, and consistency. Report concrete findings ordered by impact, "
+                    "cite file paths and relevant code, and do not modify files."
+                )
+                context = index.summary() + "\n\nUI source excerpts:\n" + context
+            else:
+                raise ValueError(f"Unknown project action: {action}")
+        except (OSError, UnicodeError, ValueError) as error:
+            self.notify(f"Unable to prepare project review: {error}", severity="error")
+            return
+        await self._send_prompt(prompt, context, allow_tools=False)
+
+    async def _probe_provider(self) -> None:
+        profile = self.config.provider
+        api_key = os.environ.get(profile.api_key_env, "")
+        if not api_key:
+            self.notify(
+                f"Set {profile.api_key_env} before probing this provider",
+                severity="warning",
+            )
+            return
+        try:
+            result = await probe_provider(profile.base_url, api_key, profile.timeout)
+        except (httpx.HTTPError, ProviderProtocolError) as error:
+            self.notify(
+                f"Provider probe failed: {redact_secrets(str(error), [api_key])}",
+                severity="error",
+            )
+            return
+        profile.models = list(result.models)
+        profile.supports_tools = result.supports_tools
+        if self.session.model not in profile.models and profile.models:
+            self.session.model = profile.default_model if profile.default_model in profile.models else profile.models[0]
+        self.sessions.save(self.session)
+        self._save_config()
+        capability = (
+            "tool calls supported"
+            if result.supports_tools is True
+            else "tool calls unsupported"
+            if result.supports_tools is False
+            else "tool support unknown"
+        )
+        self.notify(
+            f"Connected to {self.config.active_provider}: {len(result.models)} model(s), {capability}"
+        )
+
     def _switch_language(self, language: str) -> None:
         self.language = "fa" if language == "fa" else "en" if language == "en" else ("fa" if self.language == "en" else "en")
         self.config.ui.language = self.language
@@ -439,12 +1409,15 @@ class FangerApp(App[None]):
         self._save_config()
 
     def _set_mode(self, mode: str) -> None:
+        if self.session.agent != "build":
+            self.notify("Build/Plan mode is available only in the Build agent", severity="warning")
+            return
         self.mode = mode.lower() if mode.lower() in {"build", "plan"} else ("plan" if self.mode == "build" else "build")
         self.session.mode = self.mode
         self._refresh_ui()
 
     def _switch_session(self) -> None:
-        sessions = self.sessions.all()
+        sessions = self.sessions.all(str(self.project_root))
         if sessions:
             ids = [session.id for session in sessions]
             current = ids.index(self.session.id) if self.session.id in ids else -1
@@ -465,7 +1438,7 @@ class FangerApp(App[None]):
             self.query_one("#session-prompt", PromptInput).focus()
 
     def _choose_model(self) -> None:
-        models = self.config.models
+        models = self.config.provider.models or self.config.models
         if models:
             index = models.index(self.session.model) if self.session.model in models else -1
             self.session.model = models[(index + 1) % len(models)]
@@ -490,6 +1463,9 @@ class FangerApp(App[None]):
             self.action_new_session()
 
     def _undo_last(self) -> None:
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("File edits are available only in Build mode", severity="warning")
+            return
         edit = self.edit_history.undo()
         if edit is None:
             self.notify("There are no accepted edits to undo", severity="warning")
@@ -501,36 +1477,103 @@ class FangerApp(App[None]):
         self.notify(f"Undid edit to {edit.path.name}")
 
     def _enable_file_edit(self) -> None:
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("File editing is available only in Build mode", severity="warning")
+            return
         if not self.screen.query("#file-content"):
             self.notify("Open a file before enabling edit mode", severity="warning")
             return
         self.screen.query_one("#file-content", TextArea).read_only = False
         self.notify("Edit mode enabled · Ctrl+S saves")
 
-    def _share(self) -> None:
+    async def _share(self) -> None:
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("Session export is available only in Build mode", severity="warning")
+            return
         target = self.project_root / f"fanger-session-{self.session.id[:8]}.md"
         body = "\n\n".join(f"## {item.role.title()}\n\n{item.content}" for item in self.session.messages)
-        target.write_text(f"# {self.session.title}\n\n{body}\n", encoding="utf-8")
+        try:
+            target = ProjectTools(self.project_root).sandbox.resolve(
+                target.name,
+                for_write=True,
+            )
+            decision = await self._ask_permission(
+                PermissionDialog(f"Create session export: {target.name}", self.language)
+            )
+            if decision not in {"allow", "allow-session"}:
+                self.notify("Session export cancelled")
+                return
+            if self.session.agent != "build" or self.mode == "plan":
+                self.notify("Session export cancelled because Build mode is no longer active")
+                return
+            with target.open("x", encoding="utf-8") as stream:
+                stream.write(f"# {self.session.title}\n\n{body}\n")
+        except FileExistsError:
+            self.notify("Session export already exists", severity="warning")
+            return
+        except (OSError, ValueError) as error:
+            self.notify(f"Unable to export session: {error}", severity="error")
+            return
         self.notify(t("share.done", self.language, path=target.name))
 
-    def _init_memory(self) -> None:
-        target = self.project_root / "FANGER.md"
+    async def _init_memory(self) -> None:
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("Project setup is available only in Build mode", severity="warning")
+            return
+        try:
+            target = ProjectTools(self.project_root).sandbox.resolve(
+                "FANGER.md",
+                for_write=True,
+            )
+        except (OSError, ValueError) as error:
+            self.notify(f"Unable to prepare project memory: {error}", severity="error")
+            return
         if target.exists():
             self.notify("FANGER.md already exists", severity="warning")
-        else:
-            target.write_text("# Project Memory\n\nAdd project conventions and useful context here.\n", encoding="utf-8")
-            self.notify(t("init.done", self.language))
+            return
+        decision = await self._ask_permission(
+            PermissionDialog(
+                "Create FANGER.md with a starter project-memory template",
+                self.language,
+            )
+        )
+        if decision not in {"allow", "allow-session"}:
+            self.notify("Project memory creation cancelled")
+            return
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify("Project memory creation cancelled because Build mode is no longer active")
+            return
+        try:
+            with target.open("x", encoding="utf-8") as stream:
+                stream.write(
+                    "# Project Memory\n\n"
+                    "Add project conventions and useful context here.\n"
+                )
+        except FileExistsError:
+            self.notify("FANGER.md already exists", severity="warning")
+            return
+        except OSError as error:
+            self.notify(f"Unable to create project memory: {error}", severity="error")
+            return
+        self.notify(t("init.done", self.language))
 
     async def _run_user_shell(self, command: str) -> None:
-        if self.mode == "plan":
+        if self.session.agent != "build" or self.mode == "plan":
             self.notify(t("tool.rejected", self.language), severity="warning")
             return
-        decision = await self.push_screen_wait(
+        if not command:
+            self.notify("Enter a shell command after !", severity="warning")
+            return
+        decision = await self._ask_permission(
             PermissionDialog(f"$ {command}", self.language, allow_session_edit=False)
         )
         if decision != "allow":
             self.notify(t("tool.rejected", self.language))
             return
+        if self.session.agent != "build" or self.mode == "plan":
+            self.notify(t("tool.rejected", self.language), severity="warning")
+            return
+        process: asyncio.subprocess.Process | None = None
         try:
             process = await asyncio.create_subprocess_shell(
                 command,
@@ -546,15 +1589,21 @@ class FangerApp(App[None]):
             self.session.messages.append(Message("tool", f"▸ {command}\n{result}", kind="tool"))
             await self.query_one("#messages", VerticalScroll).mount(MessageView(self.session.messages[-1], self.language, classes="message"))
             self.sessions.save(self.session)
-        except (OSError, TimeoutError) as error:
+        except asyncio.CancelledError:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            raise
+        except TimeoutError:
+            if process is not None and process.returncode is None:
+                process.kill()
+                await process.wait()
+            self.notify("Command timed out after 60 seconds", severity="error")
+        except OSError as error:
             self.notify(f"Command failed: {error}", severity="error")
 
     def _load_history(self) -> list[str]:
-        try:
-            import json
-            return json.loads(project_history_path(self.project_root).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return []
+        return self.history_store.load()
 
     def _save_config(self) -> None:
         if self._persist_config:

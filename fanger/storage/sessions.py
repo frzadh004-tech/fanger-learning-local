@@ -31,6 +31,10 @@ class Session:
     title: str = "New session"
     mode: str = "build"
     model: str = "gpt-4o-mini"
+    agent: str = "build"
+    project_root: str = ""
+    course_id: str | None = None
+    lesson_id: str | None = None
     messages: list[Message] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
@@ -57,12 +61,14 @@ class SessionStore:
         data["messages"] = [Message(**message) for message in data.get("messages", [])]
         return Session(**data)
 
-    def all(self) -> list[Session]:
-        """Return saved sessions ordered newest first."""
+    def all(self, project_root: str | None = None) -> list[Session]:
+        """Return saved sessions, optionally limited to one project."""
         sessions = []
         for path in self.directory.glob("*.json"):
             try:
-                sessions.append(self.load(path.stem))
+                session = self.load(path.stem)
+                if project_root is None or session.project_root == project_root:
+                    sessions.append(session)
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
         return sorted(sessions, key=lambda session: session.created_at, reverse=True)

@@ -33,6 +33,12 @@ class CommandPalette(ModalScreen[str | None]):
         """Filter the command list as the user types."""
         self.refresh_options(event.value)
 
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        """Run the highlighted command when search input is focused."""
+        options = self.query_one("#palette-options", OptionList)
+        if options.highlighted is not None:
+            self.dismiss(options.get_option_at_index(options.highlighted).id)
+
     def refresh_options(self, query: str) -> None:
         """Replace palette rows with localized, fuzzy-matched commands."""
         options = self.query_one("#palette-options", OptionList)

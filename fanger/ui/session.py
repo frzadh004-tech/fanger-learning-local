@@ -16,3 +16,4 @@ class SessionView(Vertical):
         yield Static(id="session-heading")
         yield VerticalScroll(id="messages")
         yield PromptInput(id="session-prompt")
+        yield Static(id="session-slash-suggestions", classes="slash-suggestions hidden")

@@ -22,7 +22,7 @@ class PermissionDialog(ModalScreen[str | None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog-box"):
             yield Static(t("permission.title", self.language))
-            yield Static(self.proposal, id="proposal-content")
+            yield Static(self.proposal, id="proposal-content", markup=False)
             with Horizontal():
                 yield Button(t("permission.allow", self.language), id="allow", variant="primary")
                 if self.allow_session_edit:

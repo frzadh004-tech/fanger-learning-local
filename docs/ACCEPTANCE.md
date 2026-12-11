@@ -1,0 +1,29 @@
+# Python Assistant Acceptance Checklist
+
+Status definitions: **PASS** means the requirement is implemented and has
+focused evidence; **PARTIAL** means a usable foundation exists but acceptance
+behavior is incomplete; **UNVERIFIED** means final automated validation has not
+been run after the latest code changes.
+
+| Phase | Requirement | Status | Evidence / remaining work |
+|---|---|---|---|
+| 0 — Audit | Preserve the Rust application and its learning database | PASS | Python tutor uses a separate versioned SQLite file; no Rust schema/source changes are part of this work. Final Rust format, 82 tests, and strict Clippy all passed. |
+| 0 — Audit | Record repository ground truth and implementation decisions | PARTIAL | `docs/AUDIT.md` and `docs/DECISIONS.md` exist, but the audit did not read every source file in full. |
+| 1 — Reliability | Atomic bounded prompt history, reverse search, draft restoration, and duplicate handling | PASS | Atomic 500-entry history, deduplication, Ctrl+R filtering, and unsent-draft preservation are covered by unit and Textual Pilot tests. |
+| 1 — Reliability | Consistent Git ignore rules and sensitive-file protections | PASS | `pathspec` backs tree, glob, grep, and index filters; focused tests cover negation and sensitive files. |
+| 1 — Reliability | Batch streaming renders and persist during generation | PASS | Stream updates are time-batched and saved periodically, with final persistence on terminal states. |
+| 2 — Providers | Named profiles, typed streaming events, and capability probe | PARTIAL | Profiles, typed text/tool-call events, model probe, and basic retries exist. Missing settings UI, URL validation, multiline SSE handling, 408 retries, and robust capability probe. |
+| 2 — Providers | Surface sanitized provider errors | PARTIAL | Known secrets and bearer/key-shaped values are redacted; broader logging and provider failure tests are still needed. |
+| 3 — Agents | Separate Build, Tutor, and Chat identity and conversation histories | PASS | Agent prompts are distinct; a Textual Pilot test verifies switching away and restoring Build-only history. |
+| 3 — Agents | Tutor and Chat cannot access project files or shell by default | PASS | Tutor/Chat prompts exclude project memory, neither receives model tools, Chat requires explicit `@path`, and the shell guard is tested. |
+| 3 — Build tools | Read-only Plan tools, approval-backed writes, and shell approval | PARTIAL | Plan exposes read schemas; Build mutations require approval and are compare-before-write. Text-call fallback and full cancellation/rejection tests remain. |
+| 3 — Build tools | Every provider tool call receives exactly one tool result | PARTIAL | Normal, rejected, and cancellation results are represented; cancellation during multi-call approval needs a dedicated integration test. |
+| 4 — Project UX | Bounded project index and concrete UI review context | PARTIAL | Bounded scanner and UI-source excerpts exist; no incremental cache, LOC/framework/symbol inventory, git context, or manifest/test-command extraction. |
+| 4 — Project UX | Live slash suggestions, palette actions, and temporary theme previews | PARTIAL | Keyboard-navigable inline suggestions and temporary theme previews are tested; language preview remains incomplete. |
+| 5 — Tutor | Persistent courses, lessons, progress, stages, and review queue | PARTIAL | Versioned schema, course/lesson records, self-assessments, stage transitions, and basic interval scheduling exist. |
+| 5 — Tutor | Course outline, validated lesson material, retrieval quizzes, private answer keys, grading, and remediation | PARTIAL | User-authored micro-quizzes store answer keys separately and grade exact normalized matches. Generated outlines/content, automatic quiz generation, semantic grading, and remediation are not implemented. |
+| 5 — Tutor | Exams, streaks, study-time budgets, estimates, export, and complete offline demo flows | UNVERIFIED | Not implemented yet. |
+| Final | Python suite and Rust fmt/test/strict Clippy pass on final tree | PASS | Python: 29 passed. Rust: fmt check passed, 82 tests passed, strict all-target/all-feature Clippy passed. |
+
+Focused Python checks additionally cover Tutor quiz grading without adding the
+answer to conversation history, and migration from tutor database version 1.

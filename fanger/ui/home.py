@@ -18,5 +18,6 @@ class HomeView(Vertical):
         yield Center(Logo(id="logo"))
         yield Center(Label(t("home.tagline"), id="tagline"))
         yield PromptInput(t("home.placeholder"), id="prompt")
+        yield Static(id="home-slash-suggestions", classes="slash-suggestions hidden")
         yield Static(id="home-meta")
         yield Static(id="tip", classes="muted")

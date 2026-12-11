@@ -6,19 +6,30 @@ import asyncio
 import json
 from pathlib import Path
 
+import httpx
 import pytest
 
 from fanger.agent.edits import AcceptedEdit, EditHistory
+from fanger.agent.agents import agent_prompt
+from fanger.agent.demo_client import respond as demo_respond
+from fanger.agent.ignore import ProjectIgnore
+from fanger.agent.index import ProjectIndex
+from fanger.agent.orchestrator import READ_TOOL_SCHEMAS, ToolExecutor
 from fanger.agent.permissions import PermissionDenied, require_build
+from fanger.agent.provider import ProviderEvent, ToolCall, probe_provider, stream_events
+from fanger.agent.redaction import redact_secrets
 from fanger.agent.sandbox import ProjectSandbox, SandboxViolation
 from fanger.agent.tools import ProjectTools
 from fanger.commands.registry import COMMANDS, fuzzy_search
 from fanger.commands.slash import parse_slash
 from fanger.config import FangerConfig
 from fanger.i18n import _load
+from fanger.storage.history import PromptHistoryStore
+from fanger.storage.learning import LearningStore
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import REQUIRED_KEYS, REQUIRED_MARKDOWN, REQUIRED_SYNTAX, load_themes, validate_theme
 from fanger.ui.diff_view import unified_diff
+from fanger.ui.prompt_input import PromptInput
 
 
 def test_sandbox_blocks_traversal_git_and_symlink_escape(tmp_path: Path) -> None:
@@ -50,6 +61,40 @@ def test_edit_requires_exactly_one_match_and_plan_is_read_only(tmp_path: Path) -
         tools.propose_edit("build", "main.py", "absent", "name")
     with pytest.raises(PermissionDenied):
         tools.propose_write("plan", "main.py", "bad")
+
+
+def test_tool_executor_prepares_mutations_without_committing(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "example.txt"
+    target.write_text("before\n", encoding="utf-8")
+    executor = ToolExecutor(root)
+    proposal = executor.prepare(
+        "propose_edit",
+        json.dumps({"path": "example.txt", "old": "before", "new": "after"}),
+        "build",
+    )
+    assert not isinstance(proposal, str)
+    assert target.read_text(encoding="utf-8") == "before\n"
+    with pytest.raises(PermissionDenied):
+        executor.prepare(
+            "propose_write",
+            json.dumps({"path": "example.txt", "content": "blocked"}),
+            "plan",
+        )
+    target.write_text("concurrently changed\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="changed after"):
+        executor.commit(proposal)
+    assert target.read_text(encoding="utf-8") == "concurrently changed\n"
+
+
+def test_plan_tool_set_contains_only_read_operations() -> None:
+    names = {
+        schema["function"]["name"]
+        for schema in READ_TOOL_SCHEMAS
+        if isinstance(schema.get("function"), dict)
+    }
+    assert names == {"list_dir", "glob", "grep", "read_file"}
 
 
 def test_diff_generation_and_undo(tmp_path: Path) -> None:
@@ -97,12 +142,344 @@ def test_session_atomic_roundtrip(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "sessions" / f"{session.id}.json").read_text())["title"] == "Test"
 
 
+def test_prompt_history_is_atomic_bounded_and_deduplicated(tmp_path: Path) -> None:
+    store = PromptHistoryStore(tmp_path / "history.json")
+    history = [f"prompt {index}" for index in range(502)]
+    store.save(history)
+    loaded = store.load()
+    assert len(loaded) == 500
+    assert loaded[0] == "prompt 2"
+    loaded = store.append(loaded, "prompt 10")
+    assert loaded[-1] == "prompt 10"
+    assert loaded.count("prompt 10") == 1
+    assert not list(tmp_path.glob("*.tmp"))
+    (tmp_path / "invalid.json").write_text('{"not": "an array"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON array"):
+        PromptHistoryStore(tmp_path / "invalid.json").load()
+
+
+def test_gitignore_patterns_apply_consistently_to_project_tools(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    (root / ".gitignore").write_text(
+        "*.log\n!important.log\nnested/*.tmp\n!nested/keep.tmp\n",
+        encoding="utf-8",
+    )
+    (root / "hidden.log").write_text("hidden\n", encoding="utf-8")
+    (root / "important.log").write_text("visible\n", encoding="utf-8")
+    nested = root / "nested"
+    nested.mkdir()
+    (nested / "drop.tmp").write_text("hidden\n", encoding="utf-8")
+    (nested / "keep.tmp").write_text("visible\n", encoding="utf-8")
+    ignore = ProjectIgnore(root)
+    assert ignore.matches(root / "hidden.log")
+    assert not ignore.matches(root / "important.log")
+    tools = ProjectTools(root)
+    assert tools.glob("**/*") == [".gitignore", "important.log", "nested", "nested/keep.tmp"]
+    assert tools.grep("visible") == ["important.log:1:visible", "nested/keep.tmp:1:visible"]
+
+
+def test_project_index_respects_ignore_and_builds_bounded_ui_context(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    (root / "src" / "ui").mkdir(parents=True)
+    (root / "docs").mkdir()
+    (root / "generated" / "ui").mkdir(parents=True)
+    (root / ".gitignore").write_text("generated/\n", encoding="utf-8")
+    (root / ".env").write_text("SECRET=value\n", encoding="utf-8")
+    (root / "src" / "ui" / "view.tsx").write_text(
+        "export function View() { return <main />; }\n",
+        encoding="utf-8",
+    )
+    (root / "docs" / "page.html").write_text("<main>docs</main>\n", encoding="utf-8")
+    (root / "generated" / "ui" / "ignored.tsx").write_text("hidden\n", encoding="utf-8")
+    index = ProjectIndex.scan(root, limit=10)
+    assert "src/ui/view.tsx" in index.files
+    assert "generated/ui/ignored.tsx" not in index.files
+    assert ".env" not in index.files
+    context = index.ui_review_context()
+    assert "src/ui/view.tsx" in context
+    assert "docs/page.html" not in context
+    assert "SECRET=value" not in context
+
+
+def test_provider_errors_redact_known_and_bearer_credentials() -> None:
+    message = redact_secrets(
+        "request failed with Bearer secret-token and api_key=other-secret",
+        ["secret-token"],
+    )
+    assert "secret-token" not in message
+    assert "other-secret" not in message
+    assert "[redacted]" in message
+
+
+def test_tutor_and_chat_prompts_exclude_project_memory(tmp_path: Path) -> None:
+    (tmp_path / "FANGER.md").write_text("private project convention\n", encoding="utf-8")
+    for agent in ("tutor", "chat"):
+        prompt = agent_prompt(tmp_path, "build", agent)
+        assert "private project convention" not in prompt
+        assert "Project root:" not in prompt
+    assert "private project convention" in agent_prompt(tmp_path, "build", "build")
+
+
+def test_offline_demo_has_agent_specific_tutor_response() -> None:
+    async def run() -> None:
+        response = "".join(
+            [
+                chunk
+                async for chunk in demo_respond(
+                    "Explain this",
+                    agent="tutor",
+                    tutor_context="Lesson: Variables\nObjectives: Name values\nTeaching stage: explanation",
+                )
+            ]
+        )
+        assert "Variables" in response
+        assert "Name values" in response
+        assert "demo draft" in response
+
+    asyncio.run(run())
+
+
+def test_learning_store_persists_courses_progress_and_teaching_stages(tmp_path: Path) -> None:
+    database = tmp_path / "learning.sqlite3"
+    store = LearningStore(database)
+    course = store.create_course(
+        "Python foundations",
+        description="A gradual introduction",
+        language="en",
+    )
+    lesson = store.create_lesson(
+        course.id,
+        "Variables",
+        objectives=["Name values", "Assign a value"],
+        content="A variable refers to a value.",
+    )
+    session = store.start_tutor_session("conversation-1", course.id, lesson.id)
+    assert session.teaching_stage == "explanation"
+    assert store.progress(lesson.id).status == "in_progress"
+    assert store.advance_tutor_stage("conversation-1", "example").teaching_stage == "example"
+    with pytest.raises(ValueError, match="Invalid teaching-stage transition"):
+        store.advance_tutor_stage("conversation-1", "completed")
+
+    first = store.record_assessment(lesson.id, 0.9)
+    assert first.status == "completed"
+    assert first.mastery_score == pytest.approx(0.9)
+    assert first.interval_days == 1
+    second = store.record_assessment(lesson.id, 0.4)
+    assert second.status == "in_progress"
+    assert second.repetitions == 0
+    assert second.interval_days == 1
+    store.close()
+
+    restored = LearningStore(database)
+    assert restored.get_course(course.id).title == "Python foundations"
+    assert restored.get_lesson(lesson.id).objectives == ("Name values", "Assign a value")
+    assert restored.tutor_session("conversation-1").teaching_stage == "example"
+    assert restored.progress(lesson.id).mastery_score == pytest.approx(0.75)
+    assert restored.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    restored.close()
+
+
+def test_tutor_quiz_hides_separate_answer_key_and_records_attempts(tmp_path: Path) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+    course = store.create_course("Testing")
+    lesson = store.create_lesson(course.id, "Assertions")
+    store.start_tutor_session("quiz-session", course.id, lesson.id)
+    store.save_quiz(
+        lesson.id,
+        "What does this assertion check?",
+        ["value equals 3", "value == 3"],
+        hint="Compare the expected and actual values.",
+    )
+
+    prompt = store.quiz_prompt(lesson.id)
+    assert prompt.question == "What does this assertion check?"
+    assert not hasattr(prompt, "accepted_answers")
+    incorrect = store.grade_quiz("quiz-session", "it checks nothing")
+    correct = store.grade_quiz("quiz-session", "VALUE == 3")
+    assert not incorrect.correct
+    assert incorrect.hint == "Compare the expected and actual values."
+    assert correct.correct
+    assert (
+        store.connection.execute("SELECT COUNT(*) FROM quiz_attempts").fetchone()[0]
+        == 2
+    )
+    store.close()
+
+
+def test_learning_store_migrates_existing_version_one_database(tmp_path: Path) -> None:
+    path = tmp_path / "learning.sqlite3"
+    store = LearningStore(path)
+    course = store.create_course("Existing course")
+    with store.connection:
+        store.connection.execute("DROP TABLE quiz_attempts")
+        store.connection.execute("DROP TABLE lesson_quizzes")
+        store.connection.execute("PRAGMA user_version = 1")
+    store.close()
+
+    migrated = LearningStore(path)
+    assert migrated.get_course(course.id).title == "Existing course"
+    assert migrated.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert migrated.connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lesson_quizzes'"
+    ).fetchone()
+    migrated.close()
+
+
+def test_tutor_quiz_ui_grades_without_adding_answer_to_chat_history(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    course = learning.create_course("Testing")
+    lesson = learning.create_lesson(course.id, "Assertions")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+    app.session.agent = "tutor"
+    app.session.course_id = course.id
+    app.session.lesson_id = lesson.id
+    learning.start_tutor_session(app.session.id, course.id, lesson.id)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._quiz_command("new What does the assertion check? => value equals 3")
+            app._quiz_command("")
+            await pilot.pause()
+            await pilot.click("#modal-input")
+            await pilot.press(*list("value equals 3"), "enter")
+            await pilot.pause()
+            assert learning.connection.execute(
+                "SELECT correct FROM quiz_attempts"
+            ).fetchone()[0] == 1
+            assert all("value equals 3" not in item.content for item in app.session.messages)
+
+    asyncio.run(run())
+    learning.close()
+
+
 def test_config_roundtrip(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     config = FangerConfig()
     config.models = ["model-a", "model-b"]
+    config.ui.default_agent = "tutor"
     config.save(path)
-    assert FangerConfig.load(path).models == ["model-a", "model-b"]
+    restored = FangerConfig.load(path)
+    assert restored.models == ["model-a", "model-b"]
+    assert restored.ui.default_agent == "tutor"
+
+
+def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) -> None:
+    legacy = tmp_path / "legacy.toml"
+    legacy.write_text(
+        '[provider]\nbase_url = "http://localhost:9000/v1"\n'
+        'api_key_env = "LOCAL_KEY"\ndefault_model = "legacy-model"\n',
+        encoding="utf-8",
+    )
+    migrated = FangerConfig.load(legacy)
+    assert migrated.active_provider == "default"
+    assert migrated.provider.default_model == "legacy-model"
+
+    migrated.providers["local"] = type(migrated.provider)(
+        base_url="http://localhost:8000/v1",
+        api_key_env="LOCAL_KEY",
+        default_model="local-model",
+        models=["local-model", "local-fast"],
+        supports_tools=True,
+    )
+    migrated.select_provider("local")
+    migrated.save(legacy)
+    restored = FangerConfig.load(legacy)
+    assert restored.active_provider == "local"
+    assert restored.provider.models == ["local-model", "local-fast"]
+    assert restored.provider.supports_tools is True
+    assert restored.provider.base_url == "http://localhost:8000/v1"
+
+
+def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    requests = 0
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    monkeypatch.setattr("fanger.agent.provider.asyncio.sleep", no_sleep)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        assert request.headers["Authorization"] == "Bearer test-secret"
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={"data": [{"id": "model-a", "supports_tools": True}]},
+            )
+        if requests == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        first = {
+            "choices": [
+                {
+                    "delta": {
+                        "content": "checking ",
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "function": {"name": "read_file", "arguments": '{"path":'},
+                            }
+                        ],
+                    }
+                }
+            ]
+        }
+        second = {
+            "choices": [
+                {
+                    "delta": {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "function": {"arguments": '"README.md"}'},
+                            }
+                        ]
+                    },
+                    "finish_reason": "tool_calls",
+                }
+            ]
+        }
+        body = (
+            f"data: {json.dumps(first)}\n\n"
+            f"data: {json.dumps(second)}\n\n"
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=body)
+
+    transport = httpx.MockTransport(handler)
+
+    async def run() -> None:
+        events = [
+            event
+            async for event in stream_events(
+                "http://localhost/v1",
+                "test-secret",
+                "model-a",
+                [{"role": "user", "content": "inspect"}],
+                tools=[{"type": "function"}],
+                transport=transport,
+            )
+        ]
+        assert [event.kind for event in events] == ["text", "tool_call", "done"]
+        assert events[0].text == "checking "
+        assert events[1].tool_call is not None
+        assert json.loads(events[1].tool_call.arguments) == {"path": "README.md"}
+        assert events[2].finish_reason == "tool_calls"
+        result = await probe_provider("http://localhost/v1", "test-secret", transport=transport)
+        assert result.models == ("model-a",)
+        assert result.supports_tools is True
+
+    asyncio.run(run())
+    assert requests == 3
 
 
 def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path) -> None:
@@ -111,7 +488,12 @@ def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path)
     async def run(size: tuple[int, int]) -> None:
         config = FangerConfig()
         store = SessionStore(tmp_path / f"sessions-{size[0]}")
-        app = FangerApp(tmp_path, config=config, session_store=store)
+        app = FangerApp(
+            tmp_path,
+            config=config,
+            session_store=store,
+            learning_store=LearningStore(tmp_path / f"learning-{size[0]}.sqlite3"),
+        )
         async with app.run_test(size=size) as pilot:
             await pilot.pause()
             assert app.query_one("#home")
@@ -133,3 +515,268 @@ def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path)
 
     asyncio.run(run((80, 24)))
     asyncio.run(run((48, 16)))
+
+
+def test_slash_completion_and_reverse_history_search(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.prompt_history = ["first prompt", "newer prompt", "/theme nord"]
+    app.history_index = len(app.prompt_history)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#prompt")
+            editor = app.query_one("#prompt", PromptInput)
+            editor.text = "unsent draft"
+            await pilot.press("up")
+            assert editor.text == "/theme nord"
+            await pilot.press("up")
+            assert editor.text == "newer prompt"
+            await pilot.press("down")
+            await pilot.press("down")
+            assert editor.text == "unsent draft"
+            editor.text = ""
+            await pilot.press(*list("/r"))
+            await pilot.pause()
+            assert app.slash_candidates["prompt"] == ["/review", "/review-ui"]
+            await pilot.press("down")
+            assert app.slash_selection["prompt"] == 1
+            await pilot.press("tab")
+            assert app.query_one("#prompt", PromptInput).text == "/review-ui "
+
+            await pilot.press("ctrl+r")
+            await pilot.pause()
+            await pilot.press(*list("nord"), "enter")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.query_one("#prompt", PromptInput).text == "/theme nord"
+
+    asyncio.run(run())
+
+
+def test_tool_proposal_rejection_and_approval_in_textual_ui(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "example.txt"
+    target.write_text("before\n", encoding="utf-8")
+    app = FangerApp(
+        root,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    executor = ToolExecutor(root)
+    proposal = executor.prepare(
+        "propose_write",
+        json.dumps({"path": "example.txt", "content": "after\n"}),
+        "build",
+    )
+    assert not isinstance(proposal, str)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            rejected = asyncio.create_task(app._approve_tool(executor, proposal))
+            await pilot.pause()
+            await pilot.click("#reject")
+            assert "Rejected" in await rejected
+            assert target.read_text(encoding="utf-8") == "before\n"
+
+            approved = asyncio.create_task(app._approve_tool(executor, proposal))
+            await pilot.pause()
+            await pilot.click("#allow")
+            assert "Approved" in await approved
+            assert target.read_text(encoding="utf-8") == "after\n"
+            assert app.edit_history.paths == [str(target)]
+
+    asyncio.run(run())
+
+
+def test_build_agent_stream_runs_approved_tool_and_continues(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "created.txt"
+    monkeypatch.setenv("FANGER_TEST_KEY", "test-secret")
+    config = FangerConfig()
+    config.provider.api_key_env = "FANGER_TEST_KEY"
+    app = FangerApp(
+        root,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    calls = 0
+
+    async def fake_stream(*args: object, **kwargs: object):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            yield ProviderEvent(
+                "tool_call",
+                tool_call=ToolCall(
+                    "call_1",
+                    "propose_write",
+                    json.dumps({"path": "created.txt", "content": "approved\n"}),
+                ),
+            )
+        else:
+            yield ProviderEvent("text", text="The approved file is ready.")
+        yield ProviderEvent("done", finish_reason="stop")
+
+    monkeypatch.setattr(app_module, "stream_events", fake_stream)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await app._send_prompt("Create the file")
+            await pilot.pause()
+            assert app.screen.__class__.__name__ == "PermissionDialog"
+            await pilot.click("#allow")
+            assert app.run_task is not None
+            await app.run_task
+            assert target.read_text(encoding="utf-8") == "approved\n"
+            assert calls == 2
+            assert any(item.role == "tool" for item in app.session.messages)
+            assert app.session.messages[-1].content == "The approved file is ready."
+
+    asyncio.run(run())
+
+
+def test_live_slash_completion_and_theme_preview(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#prompt")
+            await pilot.press(*list("/th"))
+            await pilot.pause()
+            suggestion = app.query_one("#home-slash-suggestions")
+            assert "/theme" in suggestion.render().plain
+            await pilot.press("tab")
+            assert app.query_one("#prompt").text == "/theme "
+            assert app.mode == "build"
+
+            app._open_theme_palette()
+            await pilot.pause()
+            await pilot.press(*list("nord"))
+            await pilot.pause()
+            assert app.theme == "nord"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert app.active_theme == "nord"
+
+            app._open_theme_palette()
+            await pilot.pause()
+            await pilot.press(*list("dracula"))
+            await pilot.pause()
+            assert app.theme == "dracula"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert app.theme == "nord"
+            assert app.active_theme == "nord"
+
+    asyncio.run(run())
+
+
+def test_tutor_commands_persist_course_lesson_and_adaptive_progress(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._course_command("new Python basics")
+            course_id = app.session.course_id
+            assert course_id is not None
+            app._lesson_command("new Variables")
+            lesson_id = app.session.lesson_id
+            assert lesson_id is not None
+            assert app.session.agent == "tutor"
+            assert "Lesson: Variables" in app._tutor_context()
+            app._advance_stage("next")
+            assert learning.tutor_session(app.session.id).teaching_stage == "example"
+            app._record_assessment("0.8")
+            assert learning.progress(lesson_id).mastery_score == pytest.approx(0.8)
+            assert learning.progress(lesson_id).status == "completed"
+            assert learning.get_course(course_id).title == "Python basics"
+
+    asyncio.run(run())
+
+
+def test_non_build_agent_cannot_run_user_shell(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    root = tmp_path / "project"
+    root.mkdir()
+    marker = root / "should-not-exist"
+    app = FangerApp(
+        root,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test():
+            app.session.agent = "chat"
+            await app._run_user_shell(f"touch {marker.name}")
+            assert not marker.exists()
+
+    asyncio.run(run())
+
+
+def test_agent_switch_restores_separate_project_sessions(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    root = tmp_path / "project"
+    root.mkdir()
+    sessions = SessionStore(tmp_path / "sessions")
+    app = FangerApp(
+        root,
+        config=FangerConfig(),
+        session_store=sessions,
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    build_session = app.session
+    build_session.messages.append(Message("user", "Build-only history"))
+    sessions.save(build_session)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._switch_agent("chat")
+            await pilot.pause()
+            chat_session_id = app.session.id
+            assert app.session.agent == "chat"
+            assert app.session.messages == []
+            assert not app.query_one("#file-tree").display
+            app._switch_agent("build")
+            await pilot.pause()
+            assert app.session.id == build_session.id
+            assert app.session.id != chat_session_id
+            assert app.session.messages[0].content == "Build-only history"
+
+    asyncio.run(run())
