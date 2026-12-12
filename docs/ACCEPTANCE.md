@@ -8,12 +8,16 @@ been run after the latest code changes.
 | Phase | Requirement | Status | Evidence / remaining work |
 |---|---|---|---|
 | 0 — Audit | Preserve the Rust application and its learning database | PASS | Python tutor uses a separate versioned SQLite file; no Rust schema/source changes are part of this work. Final Rust format, 82 tests, and strict Clippy all passed. |
-| 0 — Audit | Record repository ground truth and implementation decisions | PARTIAL | `docs/AUDIT.md` and `docs/DECISIONS.md` exist, but the audit did not read every source file in full. |
+| 0 — Audit | Record current Tutor ground truth and implementation decisions | PASS | `docs/AUDIT.md` records current Tutor storage, interactions, and missing requested behaviors. |
+| 0 — Preconditions | Agent settings update runtime surfaces and persist the default | PASS | Textual Pilot regression covers selection, header badge, sidebar, status line, and config reload. |
+| 0 — Preconditions | Ctrl+O and `/sessions` list all agents newest-first with filters and fuzzy search | PASS | Textual Pilot covers all-agent listing, per-agent filtering, fuzzy title search, and persisted recency sorting. |
+| 0 — Preconditions | Project-file reading failures and malicious content cannot crash or corrupt rendering | PASS | Binary/oversized file, bounded scans, worker failure, literal Rich markup, and subsequent-turn tests. |
+| 0 — Credentials | Provider keys come only from environment variables | PASS | Setup accepts variable names only; unit test confirms the secret is not stored in a credentials file or TOML. |
 | 1 — Reliability | Atomic bounded prompt history, reverse search, draft restoration, and duplicate handling | PASS | Atomic 500-entry history, deduplication, Ctrl+R filtering, and unsent-draft preservation are covered by unit and Textual Pilot tests. |
 | 1 — Reliability | Consistent Git ignore rules and sensitive-file protections | PASS | `pathspec` backs tree, glob, grep, and index filters; focused tests cover negation and sensitive files. |
 | 1 — Reliability | Batch streaming renders and persist during generation | PASS | Stream updates are time-batched and saved periodically, with final persistence on terminal states. |
-| 2 — Providers | Configure base URL and API key in-app, list models, select one, and connect; include local provider choices | PARTIAL | Wizard accepts a masked key, stores it separately with owner-only permissions, and excludes it from TOML/session/history; defaults to freemodel and offers OpenAI/freemodel/Ollama/LM Studio/llama.cpp presets. Model-list fallback is available; complete model/tool capability probing and live Freemodel smoke remain unverified. |
-| 2 — Providers | Named profiles, typed streaming events, and capability probe | PARTIAL | Profiles, typed text/tool-call events, model probe, and basic retries exist. Missing multiline SSE handling, 408 retries, OS keyring integration, and unsupported-provider text tool-call fallback. |
+| 2 — Providers | Configure base URL, discover models, select one, and connect; include local provider choices | PARTIAL | Setup accepts an environment-variable name (never the key value), defaults to freemodel, and offers OpenAI/freemodel/Ollama/LM Studio/llama.cpp presets. Model-list fallback is available; complete model/tool capability probing and live Freemodel smoke remain unverified. |
+| 2 — Providers | Named profiles, typed streaming events, and capability probe | PARTIAL | Profiles, typed text/tool-call events, model probe, and basic retries exist. Missing multiline SSE handling, 408 retries, and unsupported-provider text tool-call fallback. |
 | 2 — Providers | Surface sanitized provider errors | PARTIAL | Known secrets and bearer/key-shaped values are redacted; broader logging and provider failure tests are still needed. |
 | 3 — Agents | Separate Build, Tutor, and Chat identity and conversation histories | PASS | Agent prompts are distinct; a Textual Pilot test verifies switching away and restoring Build-only history. |
 | 3 — Agents | Tutor and Chat cannot access project files or shell by default | PASS | Tutor/Chat prompts exclude project memory, neither receives model tools, Chat requires explicit `@path`, and the shell guard is tested. |
@@ -25,7 +29,7 @@ been run after the latest code changes.
 | 5 — Tutor | Persistent courses, lessons, progress, stages, and review queue | PARTIAL | Versioned schema, course/lesson records, self-assessments, stage transitions, and basic interval scheduling exist. |
 | 5 — Tutor | Course outline, validated lesson material, retrieval quizzes, private answer keys, grading, and remediation | PARTIAL | User-authored micro-quizzes store answer keys separately and grade exact normalized matches. Generated outlines/content, automatic quiz generation, semantic grading, and remediation are not implemented. |
 | 5 — Tutor | Exams, streaks, study-time budgets, estimates, export, and complete offline demo flows | UNVERIFIED | Not implemented yet. |
-| Final | Python suite and Rust fmt/test/strict Clippy pass on final tree | PASS | Python: 34 passed. Rust: fmt check passed, 82 tests passed, strict all-target/all-feature Clippy passed. |
+| Final | Python suite and Rust fmt/test/strict Clippy pass on final tree | PASS | Python: 52 passed. Rust: `cargo fmt --check` passed, `cargo test` passed 82 tests, and strict `cargo clippy --all-targets --all-features -- -D warnings` passed. |
 
 Focused Python checks additionally cover Tutor quiz grading without adding the
 answer to conversation history, and migration from tutor database version 1.

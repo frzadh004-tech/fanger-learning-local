@@ -38,6 +38,7 @@ class Session:
     lesson_id: str | None = None
     messages: list[Message] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    updated_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     prompt_tokens: int = 0
     completion_tokens: int = 0
     usage_reported: bool = False
@@ -52,6 +53,7 @@ class SessionStore:
 
     def save(self, session: Session) -> None:
         """Atomically persist a session."""
+        session.updated_at = datetime.now(timezone.utc).isoformat()
         target = self.directory / f"{session.id}.json"
         temporary = target.with_suffix(".json.tmp")
         data = asdict(session)
@@ -84,7 +86,11 @@ class SessionStore:
                     sessions.append(session)
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
-        return sorted(sessions, key=lambda session: session.created_at, reverse=True)
+        return sorted(
+            sessions,
+            key=lambda session: session.updated_at or session.created_at,
+            reverse=True,
+        )
 
     def delete(self, session_id: str) -> None:
         """Delete a saved session."""

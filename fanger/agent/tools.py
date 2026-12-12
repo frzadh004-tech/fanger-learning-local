@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import re
 import os
 import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from pathlib import PurePath
 
 from fanger.agent.permissions import require_build
 from fanger.agent.ignore import ProjectIgnore
@@ -16,6 +18,9 @@ from fanger.agent.sandbox import ProjectSandbox
 
 MAX_FILE_BYTES = 200 * 1024
 MAX_OUTPUT = 20 * 1024
+MAX_SCAN_ENTRIES = 10_000
+MAX_SCAN_FILES = 2_000
+SKIPPED_SCAN_DIRS = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
 
 
 @dataclass(frozen=True)
@@ -39,22 +44,52 @@ class ProjectTools:
     def list_dir(self, path: str = ".") -> list[str]:
         """List entries in a project directory."""
         target = self.sandbox.resolve(path)
-        return sorted(item.name + ("/" if item.is_dir() else "") for item in target.iterdir())
+        entries: list[str] = []
+        truncated = False
+        with os.scandir(target) as iterator:
+            for entry in iterator:
+                if len(entries) >= MAX_SCAN_FILES:
+                    truncated = True
+                    break
+                entries.append(entry.name + ("/" if entry.is_dir(follow_symlinks=False) else ""))
+        results = sorted(entries)
+        if truncated:
+            results.append(f"Directory listing stopped at {MAX_SCAN_FILES} entries.")
+        return results
 
     def glob(self, pattern: str) -> list[str]:
         """Return project-relative paths matching a glob pattern."""
-        results = []
-        for path in self.sandbox.root.glob(pattern):
-            try:
-                relative = path.relative_to(self.sandbox.root)
-                self.sandbox.resolve(path)
-            except (ValueError, OSError):
-                continue
-            if any(part == ".git" for part in relative.parts):
-                continue
-            if not self.ignore.matches(path):
-                results.append(str(relative))
-        return sorted(results)
+        results: list[str] = []
+        pending = [self.sandbox.root]
+        visited_entries = 0
+        truncated = False
+        while pending and len(results) < MAX_SCAN_FILES:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    visited_entries += 1
+                    if visited_entries > MAX_SCAN_ENTRIES:
+                        truncated = True
+                        pending.clear()
+                        break
+                    path = Path(entry.path)
+                    if entry.is_symlink() or self.ignore.matches(path):
+                        continue
+                    relative = path.relative_to(self.sandbox.root)
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    if is_directory and entry.name not in SKIPPED_SCAN_DIRS:
+                        pending.append(path)
+                    if _matches_path_glob(relative, pattern):
+                        results.append(str(relative))
+                        if len(results) >= MAX_SCAN_FILES:
+                            truncated = True
+                            pending.clear()
+                            break
+                if truncated:
+                    break
+        if truncated:
+            results.append(f"Search stopped at its safety limit ({MAX_SCAN_ENTRIES} entries).")
+        return sorted(results[:-1]) + results[-1:] if truncated else sorted(results)
 
     def grep(self, pattern: str, path: str = ".", glob: str = "*") -> list[str]:
         """Search text files beneath a project path."""
@@ -63,35 +98,89 @@ class ProjectTools:
         except re.error as error:
             raise ValueError(f"Invalid search pattern: {error}") from error
         root = self.sandbox.resolve(path)
-        results = []
-        for file in root.rglob(glob):
-            if not file.is_file():
-                continue
-            if self.ignore.matches(file):
-                continue
-            if self.sandbox.warn_sensitive(file):
-                continue
+        results: list[str] = []
+        pending = [root]
+        visited_entries = 0
+        visited_files = 0
+        output_size = 0
+        truncated = False
+        while pending and output_size < MAX_OUTPUT:
+            directory = pending.pop()
             try:
-                safe = self.sandbox.resolve(file)
-                content = safe.read_text(encoding="utf-8")
-            except (OSError, UnicodeError, ValueError):
+                children = os.scandir(directory)
+            except OSError as error:
+                relative = directory.relative_to(self.sandbox.root)
+                result = f"Unable to scan {relative}: {error}"
+                results.append(result)
+                output_size += len(result)
                 continue
-            relative = safe.relative_to(self.sandbox.root)
-            results.extend(
-                f"{relative}:{line_number}:{line}"
-                for line_number, line in enumerate(content.splitlines(), 1)
-                if expression.search(line)
+            with children:
+                for entry in children:
+                    visited_entries += 1
+                    if visited_entries > MAX_SCAN_ENTRIES:
+                        truncated = True
+                        pending.clear()
+                        break
+                    child = Path(entry.path)
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if entry.name not in SKIPPED_SCAN_DIRS and not self.ignore.matches(child):
+                            pending.append(child)
+                        continue
+                    relative_to_root = child.relative_to(root)
+                    matches_glob = (
+                        fnmatch.fnmatchcase(entry.name, glob)
+                        if "/" not in glob
+                        else _matches_path_glob(relative_to_root, glob)
+                    )
+                    if not entry.is_file(follow_symlinks=False) or not matches_glob:
+                        continue
+                    if self.ignore.matches(child) or self.sandbox.warn_sensitive(child):
+                        continue
+                    visited_files += 1
+                    if visited_files > MAX_SCAN_FILES:
+                        truncated = True
+                        pending.clear()
+                        break
+                    try:
+                        safe = self.sandbox.resolve(child)
+                        if safe.stat().st_size > MAX_FILE_BYTES:
+                            continue
+                        content = safe.read_text(encoding="utf-8")
+                    except (OSError, UnicodeError, ValueError):
+                        continue
+                    relative = safe.relative_to(self.sandbox.root)
+                    for line_number, line in enumerate(content.splitlines(), 1):
+                        if not expression.search(line):
+                            continue
+                        result = f"{relative}:{line_number}:{line}"
+                        if output_size + len(result) > MAX_OUTPUT:
+                            truncated = True
+                            break
+                        results.append(result)
+                        output_size += len(result)
+                    if truncated:
+                        break
+                if truncated:
+                    break
+        if pending and output_size >= MAX_OUTPUT:
+            truncated = True
+        if truncated:
+            results.append(
+                f"Search stopped at its safety limit "
+                f"({MAX_SCAN_ENTRIES} entries, {MAX_SCAN_FILES} files, or {MAX_OUTPUT} results)."
             )
-        return results
+        return sorted(results[:-1]) + results[-1:] if truncated else sorted(results)
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> str:
         """Read a text file with optional one-based line range."""
         target = self.sandbox.resolve(path)
         if self.sandbox.warn_sensitive(target):
             raise PermissionError("Sensitive environment files are excluded from AI context")
-        content = target.read_text(encoding="utf-8")
-        if len(content.encode()) > MAX_FILE_BYTES:
+        if target.stat().st_size > MAX_FILE_BYTES:
             raise ValueError("File exceeds the 200 KB context limit")
+        content = target.read_text(encoding="utf-8")
         lines = content.splitlines()
         return "\n".join(lines[max(0, start_line - 1) : max(start_line - 1, end_line)])
 
@@ -170,3 +259,30 @@ class ProjectTools:
             await process.wait()
             raise
         return output.decode(errors="replace")[:MAX_OUTPUT]
+
+
+def _matches_path_glob(path: PurePath, pattern: str) -> bool:
+    """Match pathlib-style glob patterns without traversing the filesystem."""
+    pattern_parts = PurePath(pattern).parts
+    path_parts = path.parts
+    if pattern_parts.count("**") == 0:
+        return len(path_parts) == len(pattern_parts) and all(
+            fnmatch.fnmatchcase(value, part)
+            for value, part in zip(path_parts, pattern_parts, strict=True)
+        )
+    if pattern_parts.count("**") == 1:
+        index = pattern_parts.index("**")
+        prefix = pattern_parts[:index]
+        suffix = pattern_parts[index + 1 :]
+        if len(path_parts) < len(prefix) + len(suffix):
+            return False
+        prefix_matches = all(
+            fnmatch.fnmatchcase(value, part)
+            for value, part in zip(path_parts[: len(prefix)], prefix, strict=True)
+        )
+        suffix_matches = all(
+            fnmatch.fnmatchcase(value, part)
+            for value, part in zip(path_parts[len(path_parts) - len(suffix) :], suffix, strict=True)
+        )
+        return prefix_matches and suffix_matches
+    return path.match(pattern)

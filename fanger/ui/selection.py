@@ -7,6 +7,7 @@ from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList, Static
 from textual.widgets.option_list import Option
+from rich.markup import escape
 
 
 class SelectionPalette(ModalScreen[str | None]):
@@ -42,7 +43,7 @@ class SelectionPalette(ModalScreen[str | None]):
         folded = query.strip().casefold()
         for value, label in self.choices:
             if folded in label.casefold():
-                options.add_option(Option(label, id=value))
+                options.add_option(Option(escape(label), id=value))
         if options.option_count:
             options.highlighted = 0
 

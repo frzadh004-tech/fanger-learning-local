@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,7 @@ from fanger.agent.tools import MAX_FILE_BYTES
 from fanger.agent.ignore import ProjectIgnore
 
 MAX_INDEX_FILES = 2000
+MAX_INDEX_ENTRIES = 20_000
 MAX_REVIEW_FILES = 12
 MAX_REVIEW_BYTES = 100 * 1024
 EXCLUDED_DIRS = {".git", ".venv", "venv", "node_modules", "target", ".tox", "__pycache__"}
@@ -34,23 +36,43 @@ class ProjectIndex:
         ignore = ProjectIgnore(sandbox.root)
         files: list[str] = []
         truncated = False
-        for path in sandbox.root.rglob("*"):
-            relative = path.relative_to(sandbox.root)
-            if any(part in EXCLUDED_DIRS for part in relative.parts):
-                continue
-            if path.is_dir() or ignore.matches(path):
-                continue
-            if not path.is_file() or path.name == ".env" or path.name.startswith(".env."):
-                continue
-            try:
-                safe = sandbox.resolve(path)
-            except (OSError, ValueError):
-                continue
-            files.append(safe.relative_to(sandbox.root).as_posix())
-            if len(files) > limit:
-                files.pop()
-                truncated = True
-                break
+        pending = [sandbox.root]
+        visited_entries = 0
+        while pending:
+            directory = pending.pop()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    visited_entries += 1
+                    if visited_entries > MAX_INDEX_ENTRIES:
+                        truncated = True
+                        pending.clear()
+                        break
+                    path = Path(entry.path)
+                    relative = path.relative_to(sandbox.root)
+                    if entry.is_symlink() or any(
+                        part in EXCLUDED_DIRS for part in relative.parts
+                    ):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if not ignore.matches(path):
+                            pending.append(path)
+                        continue
+                    if (
+                        not entry.is_file(follow_symlinks=False)
+                        or ignore.matches(path)
+                        or path.name == ".env"
+                        or path.name.startswith(".env.")
+                    ):
+                        continue
+                    safe = sandbox.resolve(path)
+                    files.append(safe.relative_to(sandbox.root).as_posix())
+                    if len(files) > limit:
+                        files.pop()
+                        truncated = True
+                        pending.clear()
+                        break
+                if truncated:
+                    break
         return cls(sandbox.root, tuple(sorted(files)), truncated)
 
     def summary(self) -> str:

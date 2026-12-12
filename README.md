@@ -191,21 +191,24 @@ switching, project analysis, shell commands, editing, export, and project setup
 are restricted to Build. Plan offers read-only model tools; proposed writes and
 shell commands require explicit approval before execution.
 
+`/settings` opens the settings center. Choose the active agent and save to
+update the current session, top badge, sidebar, status bar, and startup default.
+`Ctrl+O` or `/sessions` opens every saved session, newest first; filter by
+Build, Tutor, Chat, or all sessions and fuzzy-search the session title.
+
 The default provider profile is Freemodel at `https://freemodel.in/v1`. Press
-`Ctrl+P`, choose **Configure provider and API key**, enter a profile name and
-API base URL, paste the API key into the masked key field, and choose a model
-from the provider's `/models` response. The key is saved separately in
-`~/.config/fanger/credentials.json` with owner-only file permissions; it is not
-written to the TOML config, session, or prompt history. Leave the key field
-blank when reconnecting to keep the saved key. For local inference, use the
-Ollama (`http://localhost:11434/v1`) or LM Studio
-(`http://localhost:1234/v1`) preset; local endpoints may omit the API key.
+`Ctrl+P`, choose **Configure provider**, enter a profile name and API base URL,
+specify the environment-variable name that contains the API key, then choose a
+model from the provider's `/models` response. The application never prompts
+for, writes, logs, or stores API-key values. For example, set
+`FREEMODEL_API_KEY` in the environment before launching Fanger. Local inference
+presets such as Ollama (`http://localhost:11434/v1`) and LM Studio
+(`http://localhost:1234/v1`) may omit an API-key environment variable.
 Remote endpoints require HTTPS.
 
-The TOML config holds provider names, API base URLs, model lists, and settings,
-but never contains a key value. Existing profiles that specify an environment
-variable continue to use it as a fallback. For users who prefer manual
-endpoint setup, a local profile can also be added to the TOML file:
+The TOML config holds provider names, API base URLs, environment-variable
+names, model lists, and settings, but never a key value. For users who prefer
+manual endpoint setup, a local profile can also be added to the TOML file:
 
 ```toml
 active_provider = "local"
@@ -220,6 +223,12 @@ Use `/provider setup` or the command palette to add a profile, `/provider
 local` to select one, `/probe` to refresh its model list, and `/models` to pick
 a model. Without a configured endpoint and key, deterministic offline demo
 responses are used. The demo mode does not contact a provider or modify files.
+
+Use `/sessions` to search and reopen saved conversations across projects;
+choosing a conversation also restores its project workspace. `/courses` lists
+saved courses with their lesson counts, and `/lessons` lists lessons from every
+saved course. Opening a lesson restores its previous Tutor conversation when
+one exists, or starts a separate conversation for that lesson.
 
 Tutor courses and progress are stored in a separate versioned SQLite database
 under Fanger's user data directory; the Rust Academy database and schema are

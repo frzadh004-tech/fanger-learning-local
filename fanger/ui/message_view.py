@@ -28,8 +28,8 @@ class MessageView(Vertical):
         )
         yield Horizontal(Static("▌", classes="message-bar"), Static(f"[b]{label}[/b]", classes="message-label"))
         if self.message.kind == "tool":
-            yield Static(self.message.content, classes="tool-line")
+            yield Static(self.message.content, classes="tool-line", markup=False)
         elif self.message.role == "user":
-            yield Static(self.message.content, classes="user-content")
+            yield Static(self.message.content, classes="user-content", markup=False)
         else:
             yield Markdown(self.message.content, classes="assistant-content")

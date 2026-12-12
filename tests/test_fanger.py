@@ -26,7 +26,6 @@ from fanger.commands.slash import parse_slash
 from fanger.config import FangerConfig, ProviderProfile, validate_provider_url
 from fanger.i18n import _load
 from fanger.storage.history import PromptHistoryStore
-from fanger.storage.credentials import CredentialStore
 from fanger.storage.learning import LearningStore
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import REQUIRED_KEYS, REQUIRED_MARKDOWN, REQUIRED_SYNTAX, load_themes, validate_theme
@@ -148,6 +147,194 @@ def test_session_atomic_roundtrip(tmp_path: Path) -> None:
     assert json.loads((tmp_path / "sessions" / f"{session.id}.json").read_text())["title"] == "Test"
 
 
+def test_sessions_are_ordered_by_latest_persisted_update(tmp_path: Path) -> None:
+    store = SessionStore(tmp_path / "sessions")
+    older = Session(title="Older", messages=[Message("user", "first")])
+    newer = Session(title="Newer", messages=[Message("user", "second")])
+
+    store.save(older)
+    store.save(newer)
+
+    sessions = store.all()
+    assert sessions[0].id == newer.id
+    assert sessions[-1].id == older.id
+
+
+def test_saved_sessions_command_lists_and_restores_conversations_across_projects(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    original_root = tmp_path / "original"
+    saved_root = tmp_path / "saved-project"
+    original_root.mkdir()
+    saved_root.mkdir()
+    sessions = SessionStore(tmp_path / "sessions")
+    saved = Session(
+        title="English practice",
+        agent="tutor",
+        project_root=str(saved_root),
+        messages=[
+            Message("user", "I want to learn English"),
+            Message("assistant", "Let's begin with greetings."),
+        ],
+    )
+    sessions.save(saved)
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        original_root,
+        config=FangerConfig(),
+        session_store=sessions,
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._run_slash("sessions", "")
+            await pilot.pause()
+            options = app.screen.query_one("#selection-options")
+            assert options.option_count == 2
+            await pilot.click("#selection-search")
+            await pilot.press(*list("English practice"), "enter")
+            await pilot.pause(0.25)
+            assert app.session.id == saved.id
+            assert app.project_root == saved_root
+            assert [message.content for message in app.session.messages] == [
+                "I want to learn English",
+                "Let's begin with greetings.",
+            ]
+            assert not app.query_one("#session-view").has_class("hidden")
+
+    asyncio.run(run())
+    learning.close()
+
+
+def test_agent_switch_updates_every_surface_and_persists_default_agent(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fanger.app import FangerApp
+
+    config_directory = tmp_path / "config"
+    monkeypatch.setattr("fanger.config.config_dir", lambda: config_directory)
+    config = FangerConfig()
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app._persist_config = True
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._run_slash("settings", "")
+            await pilot.pause()
+            options = app.screen.query_one("#settings-agent-options")
+            options.highlighted = 1
+            await pilot.click("#settings-save")
+            await pilot.pause()
+            assert app.session.agent == "tutor"
+            assert config.ui.default_agent == "tutor"
+            assert "Tutor" in str(app.query_one("#topbar").content)
+            assert "Tutor" in str(app.query_one("#sidebar-agent").content)
+            assert "Tutor" in str(app.query_one("#status").content)
+            config.ui.default_agent = "build"
+            app._run_slash("settings", "")
+            await pilot.pause()
+            options = app.screen.query_one("#settings-agent-options")
+            options.highlighted = 1
+            await pilot.click("#settings-save")
+            await pilot.pause()
+            restored = FangerConfig.load(config_directory / "config.toml")
+            assert restored.ui.default_agent == "tutor"
+
+    asyncio.run(run())
+    app.learning.close()
+
+
+def test_sessions_picker_filters_agents_and_fuzzy_searches_all_sessions(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    store = SessionStore(tmp_path / "sessions")
+    for agent, title in (
+        ("build", "Build workspace"),
+        ("tutor", "German tutoring"),
+        ("chat", "General discussion"),
+    ):
+        store.save(
+            Session(
+                title=title,
+                agent=agent,
+                project_root=str(tmp_path),
+                messages=[Message("user", f"hello from {agent}")],
+            )
+        )
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=store,
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.press("ctrl+o")
+            await pilot.pause()
+            screen = app.screen
+            assert screen.query_one("#session-filter-all")
+            assert screen.query_one("#session-filter-build")
+            assert screen.query_one("#session-filter-tutor")
+            assert screen.query_one("#session-filter-chat")
+            options = screen.query_one("#selection-options")
+            assert options.option_count == 4
+            assert "New session" in str(options.get_option_at_index(0).prompt)
+            await pilot.click("#session-filter-tutor")
+            assert options.option_count == 1
+            await pilot.click("#session-filter-all")
+            search = screen.query_one("#selection-search")
+            search.value = "grman"
+            await pilot.pause()
+            assert options.option_count == 1
+            assert "German tutoring" in str(options.get_option_at_index(0).prompt)
+
+    asyncio.run(run())
+    app.learning.close()
+
+
+def test_tool_message_renders_project_content_as_literal_text(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+    from fanger.ui.message_view import MessageView
+    from textual.widgets import Static
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    hostile_content = "file contents: [/bold] and [not-a-style]"
+    message = Message("tool", hostile_content, kind="tool")
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await app.query_one("#messages").mount(
+                MessageView(message, "en", classes="message")
+            )
+            await pilot.pause()
+            line = app.query_one(".tool-line", Static)
+            assert line._render_markup is False
+            assert line.content == hostile_content
+            app.session.title = "[red]untrusted[/red]"
+            app._refresh_ui()
+            assert r"\[red]" in str(app.query_one("#topbar", Static).content)
+            assert app.query_one("#status")._render_markup is False
+
+    asyncio.run(run())
+    app.learning.close()
+
+
 def test_prompt_history_is_atomic_bounded_and_deduplicated(tmp_path: Path) -> None:
     store = PromptHistoryStore(tmp_path / "history.json")
     history = [f"prompt {index}" for index in range(502)]
@@ -208,6 +395,49 @@ def test_project_index_respects_ignore_and_builds_bounded_ui_context(tmp_path: P
     assert "SECRET=value" not in context
 
 
+def test_project_index_stops_after_entry_safety_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for index in range(6):
+        (tmp_path / f"source-{index}.py").write_text("pass\n", encoding="utf-8")
+    monkeypatch.setattr("fanger.agent.index.MAX_INDEX_ENTRIES", 2)
+
+    index = ProjectIndex.scan(tmp_path, limit=20)
+
+    assert index.truncated
+    assert len(index.files) <= 2
+
+
+def test_project_grep_stops_after_entry_safety_limit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for index in range(6):
+        (tmp_path / f"source-{index}.py").write_text("needle\n", encoding="utf-8")
+    monkeypatch.setattr("fanger.agent.tools.MAX_SCAN_ENTRIES", 2)
+
+    results = ProjectTools(tmp_path).grep("needle")
+
+    assert any("Search stopped at its safety limit" in result for result in results)
+    assert len(results) <= 3
+    paths = ProjectTools(tmp_path).glob("**/*")
+    assert any("Search stopped at its safety limit" in result for result in paths)
+
+
+def test_read_file_rejects_binary_and_oversized_content(tmp_path: Path) -> None:
+    binary = tmp_path / "binary.dat"
+    binary.write_bytes(b"\xff\xfe\x00")
+    oversized = tmp_path / "large.txt"
+    oversized.write_bytes(b"x" * (200 * 1024 + 1))
+    tools = ProjectTools(tmp_path)
+
+    with pytest.raises(UnicodeError):
+        tools.read_file("binary.dat")
+    with pytest.raises(ValueError, match="200 KB"):
+        tools.read_file("large.txt")
+
+
 def test_provider_errors_redact_known_and_bearer_credentials() -> None:
     message = redact_secrets(
         "request failed with Bearer secret-token and api_key=other-secret",
@@ -249,7 +479,6 @@ def test_provider_timeout_error_is_not_rendered_blank(
         config=config,
         session_store=SessionStore(tmp_path / "sessions"),
         learning_store=LearningStore(tmp_path / "learning.sqlite3"),
-        credential_store=CredentialStore(tmp_path / "credentials.json"),
     )
     app.session.model = "test-model"
 
@@ -264,6 +493,63 @@ def test_provider_timeout_error_is_not_rendered_blank(
             assert "Request failed: ``" not in response
 
     asyncio.run(run())
+
+
+def test_binary_file_tool_error_does_not_stop_following_chat_turns(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    (tmp_path / "binary.dat").write_bytes(b"\xff\xfe\x00")
+    stream_count = 0
+
+    async def fake_stream(*args: object, **kwargs: object):
+        nonlocal stream_count
+        stream_count += 1
+        if stream_count == 1:
+            yield ProviderEvent(
+                "tool_call",
+                tool_call=ToolCall("call-1", "read_file", '{"path":"binary.dat"}'),
+            )
+            yield ProviderEvent("done", finish_reason="tool_calls")
+        else:
+            yield ProviderEvent("text", text="I could not read that binary file.")
+            yield ProviderEvent("done")
+
+    monkeypatch.setattr(app_module, "stream_events", fake_stream)
+    config = FangerConfig()
+    config.provider.base_url = "http://127.0.0.1:11434/v1"
+    config.provider.preset = "ollama"
+    config.provider.supports_tools = "on"
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.demo = False
+    app.session.model = "local-model"
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await app._send_prompt("Read binary.dat")
+            assert app.run_task is not None
+            await app.run_task
+            assert any(
+                item.role == "tool" and "Tool failed:" in item.content
+                for item in app.session.messages
+            )
+            await app._send_prompt("Continue")
+            assert app.run_task is not None
+            await app.run_task
+            await pilot.pause()
+            assert app.session.messages[-1].content == "I could not read that binary file."
+            assert app.is_running
+
+    asyncio.run(run())
+    app.learning.close()
 
 
 def test_redact_masks_runtime_environment_and_common_provider_key_patterns(
@@ -465,7 +751,7 @@ def test_provider_url_validation_allows_loopback_http_only() -> None:
         validate_provider_url("https://user:pass@example.test/v1")
 
 
-def test_provider_setup_wizard_saves_local_api_key_and_selects_model(
+def test_provider_setup_uses_environment_key_and_selects_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -480,13 +766,12 @@ def test_provider_setup_wizard_saves_local_api_key_and_selects_model(
         return ProviderProbe(("model-a", "model-b"), True)
 
     monkeypatch.setattr(app_module, "probe_provider", fake_probe)
-    credential_store = CredentialStore(tmp_path / "credentials.json")
+    monkeypatch.setenv("FANGER_OLLAMA_KEY", "unit-test-provider-value")
     app = FangerApp(
         tmp_path,
         config=FangerConfig(),
         session_store=SessionStore(tmp_path / "sessions"),
         learning_store=LearningStore(tmp_path / "learning.sqlite3"),
-        credential_store=credential_store,
     )
 
     async def run() -> None:
@@ -494,10 +779,10 @@ def test_provider_setup_wizard_saves_local_api_key_and_selects_model(
             app._configure_provider()
             await pilot.pause()
             await pilot.click("#preset-ollama")
-            await pilot.click("#provider-api-key")
-            await pilot.press(*list("test-key-for-storage"))
+            await pilot.click("#provider-api-key-env")
+            await pilot.press(*list("FANGER_OLLAMA_KEY"))
             await pilot.click("#provider-connect")
-            await pilot.pause()
+            await pilot.pause(0.5)
             assert isinstance(app.screen, SelectionPalette)
             await pilot.click("#selection-search")
             await pilot.press(*list("model-b"), "enter")
@@ -508,17 +793,15 @@ def test_provider_setup_wizard_saves_local_api_key_and_selects_model(
             assert app.config.provider.supports_tools == "auto"
             assert app.config.provider.detected_tools is True
             assert app.demo is False
-
     asyncio.run(run())
-    assert calls == [("http://127.0.0.1:11434/v1", "test-key-for-storage")]
-    assert credential_store.get("ollama") == "test-key-for-storage"
-    assert app._provider_api_key() == "test-key-for-storage"
-    if os.name == "posix":
-        assert (tmp_path / "credentials.json").stat().st_mode & 0o777 == 0o600
+    assert calls == [("http://127.0.0.1:11434/v1", "unit-test-provider-value")]
+    assert app._provider_api_key() == "unit-test-provider-value"
+    assert not (tmp_path / "credentials.json").exists()
     saved_config = tmp_path / "configured.toml"
     app.config.save(saved_config)
     saved_text = saved_config.read_text(encoding="utf-8")
-    assert "test-key-for-storage" not in saved_text
+    assert "unit-test-provider-value" not in saved_text
+    assert 'api_key_env = "FANGER_OLLAMA_KEY"' in saved_text
 
 
 def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) -> None:
@@ -694,6 +977,40 @@ def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path)
 
     asyncio.run(run((80, 24)))
     asyncio.run(run((48, 16)))
+
+
+def test_chat_messages_remain_visible_after_multiple_turns(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+    from textual.containers import VerticalScroll
+    from textual.widgets import Markdown
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test(size=(80, 24)) as pilot:
+            for index in range(4):
+                await app._send_prompt(f"question {index}")
+                assert app.run_task is not None
+                await app.run_task
+                await pilot.pause(0.05)
+
+            panel = app.query_one("#messages", VerticalScroll)
+            last_message = panel.children[-1]
+            markdown = last_message.query_one(Markdown)
+            assert len(app.session.messages) == 8
+            assert app.session.messages[-1].content
+            assert markdown.size.height > 0
+            assert last_message.region.y < panel.region.bottom
+            assert last_message.region.bottom > panel.region.y
+
+    asyncio.run(run())
+    learning.close()
 
 
 def test_slash_completion_and_reverse_history_search(tmp_path: Path) -> None:
@@ -1082,6 +1399,70 @@ def test_tutor_commands_persist_course_lesson_and_adaptive_progress(tmp_path: Pa
             assert learning.progress(lesson_id).mastery_score == pytest.approx(0.8)
             assert learning.progress(lesson_id).status == "completed"
             assert learning.get_course(course_id).title == "Python basics"
+
+    asyncio.run(run())
+    learning.close()
+
+
+def test_lessons_command_lists_saved_courses_and_restores_each_tutor_chat(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    course = learning.create_course("English")
+    basics = learning.create_lesson(course.id, "Basics")
+    phrases = learning.create_lesson(course.id, "Common phrases")
+    sessions = SessionStore(tmp_path / "sessions")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=sessions,
+        learning_store=learning,
+    )
+    app.session.messages.append(Message("user", "Build history stays separate"))
+    sessions.save(app.session)
+
+    async def choose_lesson(pilot, title: str) -> None:
+        app._run_slash("lessons", "")
+        await pilot.pause()
+        await pilot.click("#selection-search")
+        await pilot.press(*list(title), "enter")
+        await pilot.pause(0.2)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await choose_lesson(pilot, "English / Basics")
+            basics_session_id = app.session.id
+            assert app.session.agent == "tutor"
+            assert app.session.lesson_id == basics.id
+            assert not app.session.messages
+            app.session.messages.extend(
+                [
+                    Message("user", "Teach me greetings"),
+                    Message("assistant", "Hello means سلام."),
+                ]
+            )
+            sessions.save(app.session)
+
+            await choose_lesson(pilot, "Common phrases")
+            phrases_session_id = app.session.id
+            assert phrases_session_id != basics_session_id
+            assert app.session.lesson_id == phrases.id
+            app.session.messages.append(Message("assistant", "How are you?"))
+            sessions.save(app.session)
+
+            await choose_lesson(pilot, "English / Basics")
+            assert app.session.id == basics_session_id
+            assert app.session.lesson_id == basics.id
+            assert app.session.messages[-1].content == "Hello means سلام."
+            assert len(
+                [
+                    item
+                    for item in sessions.all()
+                    if item.agent == "tutor" and item.course_id == course.id
+                ]
+            ) == 2
 
     asyncio.run(run())
 

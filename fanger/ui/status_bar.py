@@ -13,6 +13,10 @@ from fanger.i18n import t
 class StatusBar(Static):
     """Display project, app version, language, theme, and current mode."""
 
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        kwargs.setdefault("markup", False)
+        super().__init__(*args, **kwargs)
+
     def update_status(
         self,
         root: Path,

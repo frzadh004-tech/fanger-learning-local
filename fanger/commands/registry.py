@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import Callable
-
 
 @dataclass(frozen=True)
 class Command:
@@ -26,7 +24,7 @@ COMMANDS = (
     Command("delete", "palette.delete", "palette.category.session", "", "", "delete_session"),
     Command("model", "palette.model", "palette.category.settings", "", "/models", "switch_model"),
     Command("provider", "palette.provider", "palette.category.settings", "", "/provider", "switch_provider"),
-    Command("configure-provider", "palette.configure_provider", "palette.category.settings", "", "/settings", "configure_provider"),
+    Command("configure-provider", "palette.configure_provider", "palette.category.settings", "", "/settings", "configure_settings"),
     Command("probe", "palette.probe", "palette.category.settings", "", "/probe", "probe_provider"),
     Command("agent", "palette.agent", "palette.category.settings", "", "/agent", "switch_agent"),
     Command("courses", "palette.courses", "palette.category.project", "", "/courses", "choose_course"),
@@ -56,7 +54,12 @@ COMMANDS = (
 )
 
 
-def fuzzy_search(query: str, candidates: tuple[str, ...] | list[str]) -> list[str]:
+def fuzzy_search(
+    query: str,
+    candidates: tuple[str, ...] | list[str],
+    *,
+    minimum_score: float = 0.3,
+) -> list[str]:
     """Return candidate strings ranked by substring match and fuzzy similarity."""
     needle = query.strip().casefold()
     if not needle:
@@ -65,6 +68,6 @@ def fuzzy_search(query: str, candidates: tuple[str, ...] | list[str]) -> list[st
     for candidate in candidates:
         value = candidate.casefold()
         score = 1.0 if needle in value else SequenceMatcher(None, needle, value).ratio()
-        if score >= 0.3:
+        if score >= minimum_score:
             ranked.append((score, candidate))
     return [candidate for _, candidate in sorted(ranked, key=lambda pair: (-pair[0], pair[1]))]

@@ -10,19 +10,27 @@
   Do not point the Python app at Rust's SQLite file or alter Rust schema.
 - Preserve existing command IDs and the current keyboard behavior unless a
   specific new interaction replaces it.
+- Keep saved lessons/courses in the existing Python SQLite store during tutor
+  replacement. Add the new schema alongside the existing tables only after a
+  versioned migration plan; never modify the Rust Academy schema.
+- Session recency is based on a persisted `updated_at` timestamp, while
+  `created_at` remains the immutable creation time. Older session JSON files
+  without `updated_at` use the dataclass default during loading.
+- Keep the requested environment-only provider-key policy even though older
+  versions of this Python package supported in-app local key storage. Do not
+  automatically read, migrate, or delete an old credentials file.
 
 ## Provider and agent architecture
 
 - The default provider is the `freemodel` preset at
-  `https://freemodel.in/v1`; API keys are entered in the provider setup UI and
-  stored in a separate user-local credential file with owner-only permissions.
-  TOML, sessions, and prompt history never contain key values. Existing
-  environment-variable profiles remain supported as a fallback. Existing
-  on-disk config is upgraded to schema v2 only after a timestamped backup is
+  `https://freemodel.in/v1`; provider keys are read only from environment
+  variables named in the provider profile. The UI accepts the variable name,
+  never a secret value, and no provider secret is persisted, logged, or
+  committed. Config schema v2 is upgraded only after a timestamped backup is
   made.
-- Local endpoint presets may omit a key. Redaction includes the active saved
-  key before prompt/history/session persistence, provider error display, and
-  streamed output storage.
+- Local endpoint presets may omit a key. Redaction includes active environment
+  credentials before prompt/history/session persistence, provider error
+  display, and streamed output storage.
 - Provider tool capability policy is `auto`, `on`, or `off`, separate from
   the last discovered capability. Model IDs are discovered from the endpoint;
   no model name is treated as a provider fact until returned by `/models`.
