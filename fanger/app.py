@@ -48,6 +48,7 @@ from fanger.config import (
 from fanger.i18n import t
 from fanger.paths import project_history_path
 from fanger.storage.history import PromptHistoryStore
+from fanger.storage.credentials import CredentialStore
 from fanger.storage.learning import LearningStore, STAGE_TRANSITIONS
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import load_themes
@@ -67,6 +68,17 @@ from fanger.ui.selection import SelectionPalette
 from fanger.ui.sidebar import Sidebar
 from fanger.ui.status_bar import StatusBar
 from fanger.ui.theme_palette import ThemePalette
+
+
+def provider_auth_error_message(status_code: int, source: str, api_key: str) -> str:
+    """Return a safe 401/403 provider-authentication message."""
+    del api_key
+    if status_code in {401, 403}:
+        return (
+            f"Provider authentication failed ({status_code}) using key source {source}. "
+            "Re-enter the key in Settings → Provider."
+        )
+    return f"Provider request failed ({status_code})."
 
 
 class FangerApp(App[None]):
@@ -151,6 +163,7 @@ class FangerApp(App[None]):
         )
         self.sessions = session_store or SessionStore()
         self.learning = learning_store or LearningStore()
+        self.credentials = CredentialStore()
         self.sessions.save(self.session)
         self.sidebar_visible = True
         self.tree_visible = True
@@ -963,6 +976,19 @@ class FangerApp(App[None]):
             current_view.query_one(Markdown).update(current_message.content)
             self.sessions.save(self.session)
             raise
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            if status_code in {401, 403}:
+                detail = provider_auth_error_message(
+                    status_code,
+                    self._provider_key_source(),
+                    api_key,
+                )
+            else:
+                detail = redact_secrets(str(error), [api_key]).strip() or type(error).__name__
+            current_message.content += f"\n\nRequest failed ({type(error).__name__}): `{detail}`"
+            current_view.query_one(Markdown).update(redact_secrets(current_message.content, [api_key]))
+            self.sessions.save(self.session)
         except (httpx.HTTPError, ProviderProtocolError, OSError, ValueError, RuntimeError) as error:
             detail = redact_secrets(str(error), [api_key]).strip()
             if isinstance(error, httpx.TimeoutException):
@@ -1278,7 +1304,22 @@ class FangerApp(App[None]):
 
     def _provider_api_key(self, profile: ProviderProfile | None = None) -> str:
         selected = profile or self.config.provider
-        return os.environ.get(selected.api_key_env, "")
+        profile_name = self.config.active_provider
+        key, _ = CredentialStore.resolve_source(
+            self.credentials,
+            profile_name,
+            selected.api_key_env,
+        )
+        return key
+
+    def _provider_key_source(self, profile: ProviderProfile | None = None) -> str:
+        selected = profile or self.config.provider
+        _, source = CredentialStore.resolve_source(
+            self.credentials,
+            self.config.active_provider,
+            selected.api_key_env,
+        )
+        return source
 
     def _provider_configured(self, profile: ProviderProfile | None = None) -> bool:
         selected = profile or self.config.provider
@@ -1290,6 +1331,7 @@ class FangerApp(App[None]):
 
     def _configure_provider(self) -> None:
         profile = self.config.provider
+        saved_key_last4 = self.credentials.last_four(self.config.active_provider)
         self.push_screen(
             ProviderSetupScreen(
                 self.language,
@@ -1297,51 +1339,99 @@ class FangerApp(App[None]):
                 base_url=profile.base_url,
                 api_key_env=profile.api_key_env,
                 preset=profile.preset,
+                saved_key_last4=saved_key_last4,
+                active_source=self._provider_key_source(profile),
+                models=profile.models or self.config.models,
+                selected_model=profile.default_model or self.session.model,
             ),
             self._provider_setup_submitted,
         )
 
     def _provider_setup_submitted(
         self,
-        result: tuple[str, str, str, str] | None,
+        result: tuple[str, str, str, str, str, str] | None,
     ) -> None:
         if result is None:
             return
-        name, raw_url, api_key_env, preset = result
+        action, name, raw_url, entered_key, preset, model = result
+        if action == "forget":
+            self.push_screen(
+                ConfirmModal("Forget the saved API key for this provider?"),
+                lambda confirmed: self._forget_provider_key(name, confirmed),
+            )
+            return
         try:
             validate_profile_name(name)
             base_url = validate_provider_url(raw_url)
         except ValueError as error:
-            self.notify(f"Invalid provider settings: {error}", severity="error")
+            self.notify(f"Invalid provider settings: {error}", severity="error", markup=False)
             return
         if urlsplit(base_url).scheme == "http" and not is_local_provider_url(base_url):
             self.notify(
                 "Warning: this remote provider uses unencrypted HTTP; its key may be exposed.",
                 severity="warning",
             )
+        existing_profile = self.config.providers.get(name)
+        api_key_env = existing_profile.api_key_env if existing_profile else (
+            "OPENAI_API_KEY" if preset == "openai" else
+            "FREEMODEL_API_KEY" if preset == "freemodel" else ""
+        )
         profile = ProviderProfile(
             base_url=base_url,
-            api_key_env=api_key_env.strip(),
-            default_model="",
+            api_key_env=api_key_env,
+            default_model=model,
             timeout=120 if preset == "freemodel" else 60,
             supports_tools="auto",
             preset=preset,
         )
-        if profile.api_key_env and not re.fullmatch(
-            r"[A-Za-z_][A-Za-z0-9_]*",
-            profile.api_key_env,
-        ):
-            self.notify("Enter a valid environment variable name for the API key.", severity="error")
-            return
-        api_key = os.environ.get(profile.api_key_env, "")
-        if not api_key and preset not in {"ollama", "lmstudio", "llamacpp"} and not is_local_provider_url(base_url):
+        if entered_key:
+            try:
+                self.credentials.set(name, entered_key)
+            except (OSError, ValueError) as error:
+                self.notify(f"Unable to save the API key: {type(error).__name__}", severity="error", markup=False)
+                return
+        key, source = CredentialStore.resolve_source(self.credentials, name, api_key_env)
+        if not key and preset not in {"ollama", "lmstudio", "llamacpp"} and not is_local_provider_url(base_url):
             self.notify(
-                f"Set the {profile.api_key_env or 'provider API-key environment variable'} "
-                "before connecting.",
+                "A remote provider needs an API key. Set the environment variable or enter and save a key.",
                 severity="warning",
+                markup=False,
             )
             return
-        asyncio.create_task(self._load_provider_models(name, profile, api_key))
+        self.config.providers[name] = profile
+        self.config.select_provider(name)
+        if model:
+            profile.default_model = model
+            if model not in profile.models:
+                profile.models.append(model)
+        if not self._save_config():
+            return
+        self.session.model = model or profile.default_model or self.session.model
+        self.demo = False if key or preset in {"ollama", "lmstudio", "llamacpp"} or is_local_provider_url(base_url) else True
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self.notify(
+            f"Provider saved · key source: {source}",
+            severity="information",
+            markup=False,
+        )
+        if action in {"save", "test"}:
+            asyncio.create_task(self._load_provider_models(name, profile, key))
+
+    def _forget_provider_key(self, name: str, confirmed: bool | None) -> None:
+        """Forget only the saved key and leave provider configuration intact."""
+        if not confirmed:
+            self.notify("Forget saved key cancelled")
+            return
+        try:
+            self.credentials.delete(name)
+        except (OSError, ValueError) as error:
+            self.notify(f"Unable to forget the API key: {type(error).__name__}", severity="error", markup=False)
+            return
+        self.demo = not self._provider_configured()
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self.notify("Saved API key forgotten · active source updated", markup=False)
 
     async def _load_provider_models(
         self,
@@ -1360,6 +1450,11 @@ class FangerApp(App[None]):
                 exit_on_error=False,
             )
             result = await worker.wait()
+        except httpx.HTTPStatusError as error:
+            status_code = error.response.status_code
+            detail = provider_auth_error_message(status_code, self._provider_key_source(profile), api_key)
+            self.notify(detail, severity="error", markup=False)
+            return
         except (httpx.HTTPError, ProviderProtocolError) as error:
             self.notify(
                 f"Unable to list provider models: {redact_secrets(str(error), [api_key])}",
@@ -1923,6 +2018,14 @@ class FangerApp(App[None]):
                 exit_on_error=False,
             )
             result = await worker.wait()
+        except httpx.HTTPStatusError as error:
+            detail = provider_auth_error_message(
+                error.response.status_code,
+                self._provider_key_source(profile),
+                api_key,
+            )
+            self.notify(detail, severity="error", markup=False)
+            return
         except (httpx.HTTPError, ProviderProtocolError) as error:
             self.notify(
                 f"Provider probe failed: {redact_secrets(str(error), [api_key])}",

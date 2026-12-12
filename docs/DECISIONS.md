@@ -16,9 +16,16 @@
 - Session recency is based on a persisted `updated_at` timestamp, while
   `created_at` remains the immutable creation time. Older session JSON files
   without `updated_at` use the dataclass default during loading.
-- Keep the requested environment-only provider-key policy even though older
-  versions of this Python package supported in-app local key storage. Do not
-  automatically read, migrate, or delete an old credentials file.
+- Provider keys may be entered in Settings → Provider and are saved locally
+  in `credentials.toml`, with environment variables remaining the higher-
+  priority optional source. This reverses the earlier environment-only decision
+  because the app is used on devices and desktops where launching with a shell
+  variable is inconvenient. The trade-off is that the key is stored as
+  plaintext on disk (protected as mode 0600 on POSIX); no OS keyring is
+  guaranteed, especially on Termux. `config.toml`, sessions, prompt history,
+  exports, logs, notifications, and tracebacks must never contain the key.
+  Legacy `api_key` fields are migrated once to credentials storage after a
+  `config.toml.bak` backup.
 
 ## Provider and agent architecture
 

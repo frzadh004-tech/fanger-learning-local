@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 from fanger.paths import config_dir
+from fanger.storage.credentials import CredentialStore
 
 CONFIG_VERSION = 2
 TOOL_POLICIES = {"auto", "on", "off"}
@@ -83,8 +84,12 @@ class FangerConfig:
         self.provider = self.providers[name]
 
     @classmethod
-    def load(cls, path: Path | None = None) -> "FangerConfig":
-        """Load configuration without replacing malformed user files."""
+    def load(
+        cls,
+        path: Path | None = None,
+        credentials_path: Path | None = None,
+    ) -> "FangerConfig":
+        """Load configuration and migrate legacy embedded provider keys."""
         target = path or config_dir() / "config.toml"
         if not target.exists():
             config = cls()
@@ -93,6 +98,27 @@ class FangerConfig:
             return config
         with target.open("rb") as stream:
             data: dict[str, Any] = tomllib.load(stream)
+
+        legacy_credentials: dict[str, str] = {}
+        providers_data = data.get("providers", {})
+        if isinstance(providers_data, dict):
+            for name, profile_data in providers_data.items():
+                if isinstance(profile_data, dict) and isinstance(profile_data.get("api_key"), str):
+                    legacy_credentials[str(name)] = str(profile_data.pop("api_key"))
+        provider_data = data.get("provider", {})
+        if isinstance(provider_data, dict) and isinstance(provider_data.get("api_key"), str):
+            legacy_name = str(data.get("active_provider", "default"))
+            legacy_credentials[legacy_name] = str(provider_data.pop("api_key"))
+
+        if legacy_credentials:
+            backup = target.with_name("config.toml.bak")
+            shutil.copy2(target, backup)
+            credential_store = CredentialStore(credentials_path)
+            for name, api_key in legacy_credentials.items():
+                credential_store.set(name, api_key)
+
+            credential_store = CredentialStore(credentials_path)
+
         version = data.get("config_version", 1)
         if not isinstance(version, int) or version < 1 or version > CONFIG_VERSION:
             raise ValueError(f"Unsupported config version: {version!r}")
@@ -151,7 +177,9 @@ class FangerConfig:
             providers,
             active_provider,
         )
-        if version < CONFIG_VERSION:
+        if legacy_credentials:
+            config.save(target)
+        elif version < CONFIG_VERSION:
             _backup_before_migration(target)
             config.save(target)
         return config

@@ -16,12 +16,22 @@ _MASKED_KEY = re.compile(r"\*{6,}")
 
 
 def redact(text: str) -> str:
-    """Remove active environment credentials and common API-key patterns."""
+    """Remove active environment and locally saved credentials."""
     current_values = [
         value
         for name, value in os.environ.items()
         if name.endswith("_API_KEY") and value
     ]
+    try:
+        from fanger.storage.credentials import CredentialStore
+
+        current_values.extend(
+            credential.api_key
+            for credential in CredentialStore().all()
+            if credential.api_key
+        )
+    except (OSError, ValueError):
+        pass
     return redact_secrets(text, current_values)
 
 

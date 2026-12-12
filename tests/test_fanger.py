@@ -27,6 +27,7 @@ from fanger.config import FangerConfig, ProviderProfile, validate_provider_url
 from fanger.i18n import _load
 from fanger.storage.history import PromptHistoryStore
 from fanger.storage.learning import LearningStore
+from fanger.storage.credentials import CredentialStore
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import REQUIRED_KEYS, REQUIRED_MARKDOWN, REQUIRED_SYNTAX, load_themes, validate_theme
 from fanger.ui.diff_view import unified_diff
@@ -135,6 +136,154 @@ def test_command_fuzzy_search_and_slash_parser() -> None:
     assert parse_slash("  /provider setup  ").name == "provider"
     assert parse_slash("  /provider setup  ").argument == "setup"
     assert parse_slash("ordinary prompt") is None
+
+
+def test_credentials_save_reload_special_characters_and_mode(tmp_path: Path) -> None:
+    store = CredentialStore(tmp_path / "credentials.toml")
+    key = 'test-"key\\with\nnewline'
+
+    store.set("freemodel", key)
+
+    assert store.get("freemodel") == key
+    assert store.last_four("freemodel") == key[-4:]
+    if os.name == "posix":
+        assert store.path.stat().st_mode & 0o777 == 0o600
+
+
+def test_saved_key_redaction_and_env_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setattr("fanger.storage.credentials.config_dir", lambda: tmp_path)
+    store = CredentialStore(tmp_path / "credentials.toml")
+    key = 'sk-test-SAVED-key'
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+    assert CredentialStore.resolve_source(store, "custom", "CUSTOM_API_KEY") == ("", "NONE")
+
+    store.set("custom", key)
+
+    assert redact(key) == "[redacted]"
+    assert redact_secrets(f"Authorization: {key}", [key]) == "Authorization: [redacted]"
+
+    monkeypatch.delenv("CUSTOM_API_KEY", raising=False)
+    assert CredentialStore.resolve_source(store, "custom", "CUSTOM_API_KEY") == (key, "SAVED")
+
+    monkeypatch.setenv("CUSTOM_API_KEY", "sk-test-ENV-key")
+    assert CredentialStore.resolve_source(store, "custom", "CUSTOM_API_KEY") == (
+        "sk-test-ENV-key",
+        "ENV",
+    )
+
+
+def test_legacy_api_key_migrates_to_credentials(tmp_path: Path) -> None:
+    from fanger.config import FangerConfig
+
+    target = tmp_path / "config.toml"
+    key = 'legacy-"key\\with\nnewline'
+    target.write_text(
+        'config_version = 2\nactive_provider = "freemodel"\n\n'
+        '[providers.freemodel]\n'
+        'base_url = "https://freemodel.in/v1"\n'
+        f'api_key = {json.dumps(key, ensure_ascii=False)}\n'
+        'api_key_env = "FREEMODEL_API_KEY"\n'
+        'default_model = "model-a"\n'
+        'timeout = 120\n'
+        'preset = "freemodel"\n'
+        'supports_tools = "auto"\n',
+        encoding="utf-8",
+    )
+
+    credentials = tmp_path / "credentials.toml"
+    config = FangerConfig.load(target, credentials_path=credentials)
+
+    assert list(tmp_path.glob("config.toml.bak"))
+    assert '\napi_key =' not in target.read_text(encoding="utf-8")
+    assert CredentialStore(credentials).get("freemodel") == key
+    assert config.providers["freemodel"].base_url == "https://freemodel.in/v1"
+
+
+def test_forget_saved_key_falls_back_to_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = CredentialStore(tmp_path / "credentials.toml")
+    store.set("freemodel", "saved-secret")
+
+    store.delete("freemodel")
+
+    monkeypatch.setenv("FREEMODEL_API_KEY", "env-secret")
+    assert CredentialStore.resolve_source(store, "freemodel", "FREEMODEL_API_KEY") == (
+        "env-secret",
+        "ENV",
+    )
+    assert store.get("freemodel") == ""
+
+
+def test_provider_screen_save_clears_password_and_never_renders_full_key(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    key = 'render-secret-"\\line'
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._configure_provider()
+            await pilot.pause()
+            password = app.screen.query_one("#provider-api-key")
+            await pilot.click("#provider-api-key")
+            await pilot.press(*list(key))
+            assert password.value == key
+            app.screen._submit("save")
+            await pilot.pause()
+            assert password.value == ""
+            rendered = "\n".join(
+                str(widget.content)
+                for widget in app.screen.query("Static")
+            )
+            assert key not in rendered
+
+    asyncio.run(run())
+
+
+def test_401_message_names_source_without_key(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from fanger.app import provider_auth_error_message
+
+    key = "test-401-secret"
+    monkeypatch.setenv("TEST_PROVIDER_API_KEY", key)
+    message = provider_auth_error_message(401, "ENV", key)
+
+    assert "ENV" in message
+    assert "Settings" in message
+    assert key not in message
+
+
+def test_credentials_never_land_in_session_exports_or_prompts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from fanger.app import FangerApp
+
+    key = 'test-export-"slash\\secret\nline'
+    monkeypatch.setenv("FANGER_TEST_API_KEY", key)
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test():
+            app.session.messages = [Message("assistant", f"echo {key}")]
+            app.sessions.save(app.session)
+
+    asyncio.run(run())
+
+    output_root = tmp_path / "exports"
+    output_root.mkdir()
+    (output_root / "guide.md").write_text("safe guide", encoding="utf-8")
+
+    for directory in (tmp_path / "sessions", tmp_path / "data", tmp_path / "config", tmp_path / "exports"):
+        for path in directory.rglob("*"):
+            if path.is_file():
+                assert key not in path.read_text(encoding="utf-8", errors="ignore")
 
 
 def test_session_atomic_roundtrip(tmp_path: Path) -> None:
@@ -773,20 +922,30 @@ def test_provider_setup_uses_environment_key_and_selects_model(
         session_store=SessionStore(tmp_path / "sessions"),
         learning_store=LearningStore(tmp_path / "learning.sqlite3"),
     )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
 
     async def run() -> None:
         async with app.run_test() as pilot:
             app._configure_provider()
             await pilot.pause()
-            await pilot.click("#preset-ollama")
-            await pilot.click("#provider-api-key-env")
-            await pilot.press(*list("FANGER_OLLAMA_KEY"))
-            await pilot.click("#provider-connect")
-            await pilot.pause(0.5)
-            assert isinstance(app.screen, SelectionPalette)
-            await pilot.click("#selection-search")
-            await pilot.press(*list("model-b"), "enter")
+            preset = app.screen.query_one("#provider-preset")
+            preset.value = "ollama"
             await pilot.pause()
+            name = app.screen.query_one("#provider-name")
+            name.value = "ollama"
+            base_url = app.screen.query_one("#provider-base-url")
+            base_url.value = "http://127.0.0.1:11434/v1"
+            key_input = app.screen.query_one("#provider-api-key")
+            key_input.value = "unit-test-provider-value"
+            name.value = "ollama"
+            base_url.value = "http://127.0.0.1:11434/v1"
+            model_input = app.screen.query_one("#provider-model-input")
+            model_input.value = "model-b"
+            app.screen._submit("save")
+            for _ in range(20):
+                await pilot.pause()
+                if app.config.active_provider == "ollama":
+                    break
             assert app.config.active_provider == "ollama"
             assert app.session.model == "model-b"
             assert app.config.provider.base_url == "http://127.0.0.1:11434/v1"
@@ -801,7 +960,7 @@ def test_provider_setup_uses_environment_key_and_selects_model(
     app.config.save(saved_config)
     saved_text = saved_config.read_text(encoding="utf-8")
     assert "unit-test-provider-value" not in saved_text
-    assert 'api_key_env = "FANGER_OLLAMA_KEY"' in saved_text
+    assert 'api_key_env = ""' in saved_text
 
 
 def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) -> None:

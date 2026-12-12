@@ -206,9 +206,15 @@ presets such as Ollama (`http://localhost:11434/v1`) and LM Studio
 (`http://localhost:1234/v1`) may omit an API-key environment variable.
 Remote endpoints require HTTPS.
 
-The TOML config holds provider names, API base URLs, environment-variable
-names, model lists, and settings, but never a key value. For users who prefer
-manual endpoint setup, a local profile can also be added to the TOML file:
+The TOML config holds provider names, API base URLs, optional environment-
+variable names, model lists, and settings, but never a key value. Saved API
+keys are stored separately in `~/.config/fanger/credentials.toml` as plaintext
+under mode 0600 on POSIX. This is a local convenience store, not OS keyring
+storage; Termux has no guaranteed keyring integration. Environment variables
+take precedence over saved keys, and the settings form shows only the active
+source (ENV or SAVED) plus at most the saved key's last four characters.
+For users who prefer manual endpoint setup, a local profile can also be added
+to the TOML file:
 
 ```toml
 active_provider = "local"
