@@ -15,7 +15,8 @@ class SlashCommand:
 
 def parse_slash(text: str) -> SlashCommand | None:
     """Parse input beginning with a slash; return None for ordinary prompts."""
-    if not text.startswith("/"):
+    normalized = text.strip()
+    if not normalized.startswith("/"):
         return None
-    parts = text[1:].strip().split(maxsplit=1)
+    parts = normalized[1:].split(maxsplit=1)
     return SlashCommand(parts[0].lower() if parts else "", parts[1] if len(parts) > 1 else "")

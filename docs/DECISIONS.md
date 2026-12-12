@@ -13,6 +13,19 @@
 
 ## Provider and agent architecture
 
+- The default provider is the `freemodel` preset at
+  `https://freemodel.in/v1`; API keys are entered in the provider setup UI and
+  stored in a separate user-local credential file with owner-only permissions.
+  TOML, sessions, and prompt history never contain key values. Existing
+  environment-variable profiles remain supported as a fallback. Existing
+  on-disk config is upgraded to schema v2 only after a timestamped backup is
+  made.
+- Local endpoint presets may omit a key. Redaction includes the active saved
+  key before prompt/history/session persistence, provider error display, and
+  streamed output storage.
+- Provider tool capability policy is `auto`, `on`, or `off`, separate from
+  the last discovered capability. Model IDs are discovered from the endpoint;
+  no model name is treated as a provider fact until returned by `/models`.
 - Represent provider output as typed events (text deltas, tool-call deltas,
   usage/completion, and errors) rather than mixing tool execution into HTTP
   parsing. Keep provider adapters responsible for transport and event

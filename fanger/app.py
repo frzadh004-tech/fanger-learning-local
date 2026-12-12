@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sqlite3
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from textual import events
@@ -30,15 +32,21 @@ from fanger.agent.orchestrator import (
     ToolExecutor,
 )
 from fanger.agent.provider import ProviderProtocolError, ToolCall, probe_provider, stream_events
-from fanger.agent.redaction import redact_secrets
+from fanger.agent.redaction import redact, redact_secrets
 from fanger.agent.tools import ProjectTools, Proposal
 from fanger.commands.builtin_commands import SLASH_HELP
 from fanger.commands.registry import COMMANDS
 from fanger.commands.slash import parse_slash
-from fanger.config import FangerConfig
+from fanger.config import (
+    FangerConfig,
+    ProviderProfile,
+    validate_profile_name,
+    validate_provider_url,
+)
 from fanger.i18n import t
-from fanger.paths import project_history_path
+from fanger.paths import config_dir, project_history_path
 from fanger.storage.history import PromptHistoryStore
+from fanger.storage.credentials import CredentialStore
 from fanger.storage.learning import LearningStore, STAGE_TRANSITIONS
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import load_themes
@@ -49,6 +57,7 @@ from fanger.ui.logo import ASCII_LOGO, LOGO
 from fanger.ui.message_view import MessageView
 from fanger.ui.palette import CommandPalette
 from fanger.ui.permission_dialog import PermissionDialog
+from fanger.ui.provider_setup import ProviderSetupScreen
 from fanger.ui.prompt_input import PromptInput, PromptSubmitted
 from fanger.ui.session import SessionView
 from fanger.ui.selection import SelectionPalette
@@ -114,6 +123,7 @@ class FangerApp(App[None]):
         config: FangerConfig | None = None,
         session_store: SessionStore | None = None,
         learning_store: LearningStore | None = None,
+        credential_store: CredentialStore | None = None,
         **kwargs: object,
     ) -> None:
         super().__init__(**kwargs)
@@ -131,10 +141,13 @@ class FangerApp(App[None]):
         )
         self.sessions = session_store or SessionStore()
         self.learning = learning_store or LearningStore()
+        self.credentials = credential_store or CredentialStore(
+            config_dir() / "credentials.json"
+        )
         self.sessions.save(self.session)
         self.sidebar_visible = True
         self.tree_visible = True
-        self.demo = not bool(os.environ.get(self.config.provider.api_key_env))
+        self.demo = not self._provider_configured()
         self.run_task: asyncio.Task[None] | None = None
         self.edit_history = EditHistory()
         self.approved_session_edits: set[str] = set()
@@ -190,6 +203,10 @@ class FangerApp(App[None]):
 
     def on_mount(self) -> None:
         self._refresh_ui()
+        self._apply_responsive_layout()
+        self.query_one("#prompt", PromptInput).focus()
+        if self.history_load_error:
+            self.notify(f"Unable to load prompt history: {self.history_load_error}", severity="error")
 
     def action_complete_slash(self) -> None:
         """Complete the closest registered slash command in the focused editor."""
@@ -197,7 +214,7 @@ class FangerApp(App[None]):
         if editor is None:
             return
         text = editor.text.strip()
-        if not text.startswith("/") or " " in text:
+        if not text.lstrip().startswith("/") or " " in text:
             return
         candidates = self.slash_candidates.get(editor.id or "", [])
         if not candidates:
@@ -244,11 +261,6 @@ class FangerApp(App[None]):
             target.remove_class("hidden")
         else:
             target.add_class("hidden")
-        self._apply_responsive_layout()
-        self.query_one("#prompt", PromptInput).focus()
-        if self.history_load_error:
-            self.notify(f"Unable to load prompt history: {self.history_load_error}", severity="error")
-
     def on_unmount(self) -> None:
         self.learning.close()
 
@@ -273,8 +285,8 @@ class FangerApp(App[None]):
 
     def _refresh_ui(self) -> None:
         provider = (
-            f"{self.config.active_provider} · {self.config.provider.default_model} · "
-            f"{self.config.provider.api_key_env}"
+            f"{self.config.active_provider} · {self.session.model} · "
+            f"{'configured' if self._provider_configured() else 'demo'}"
         )
         mode = (
             t(f"home.mode.{self.mode}", self.language)
@@ -380,7 +392,7 @@ class FangerApp(App[None]):
 
     def action_toggle_mode(self) -> None:
         """Toggle between permissioned Build and read-only Plan modes."""
-        if isinstance(self.focused, PromptInput) and self.focused.text.startswith("/"):
+        if isinstance(self.focused, PromptInput) and self.focused.text.lstrip().startswith("/"):
             self.action_complete_slash()
             return
         if self.session.agent != "build":
@@ -535,24 +547,25 @@ class FangerApp(App[None]):
     async def on_prompt_submitted(self, event: PromptSubmitted) -> None:
         """Handle prompts from both home and session editors."""
         event.stop()
+        submitted = redact_secrets(event.value, [self._provider_api_key()])
         editor = self.focused
         if isinstance(editor, PromptInput):
             editor.text = ""
-        command = parse_slash(event.value)
-        self._record_prompt_history(event.value)
+        command = parse_slash(submitted)
+        self._record_prompt_history(submitted)
         if command:
             self._run_slash(command.name, command.argument)
             return
-        if event.value.startswith("!"):
+        if submitted.startswith("!"):
             if self.session.agent != "build":
                 self.notify(
                     "Shell commands are available only in the Build agent",
                     severity="warning",
                 )
                 return
-            await self._run_user_shell(event.value[1:].strip())
+            await self._run_user_shell(submitted[1:].strip())
             return
-        prompt = event.value
+        prompt = submitted
         references: list[str] = []
         tools = ProjectTools(self.project_root) if self.session.agent in {"build", "chat"} else None
         for token in prompt.split() if tools is not None else ():
@@ -563,12 +576,14 @@ class FangerApp(App[None]):
                 if tools.sandbox.warn_sensitive(path):
                     self.notify("Sensitive environment files are not attached", severity="warning")
                     continue
-                references.append(f"--- {token[1:]} ---\n{tools.read_file(token[1:])}")
+                references.append(
+                    redact(f"--- {token[1:]} ---\n{tools.read_file(token[1:])}")
+                )
             except (OSError, UnicodeError, ValueError) as error:
                 self.notify(f"Unable to attach {token}: {error}", severity="warning")
         if references:
             prompt = f"{prompt}\n\nProject file context:\n" + "\n\n".join(references)
-        await self._send_prompt(event.value, prompt)
+        await self._send_prompt(submitted, prompt)
 
     async def _send_prompt(
         self,
@@ -577,6 +592,8 @@ class FangerApp(App[None]):
         *,
         allow_tools: bool = True,
     ) -> None:
+        prompt = redact(prompt)
+        agent_prompt = redact(agent_prompt) if agent_prompt is not None else None
         if not prompt.strip():
             return
         if not self.session.messages:
@@ -617,12 +634,14 @@ class FangerApp(App[None]):
     ) -> None:
         api_key = ""
         current_message, current_view = message, view
+        streamed_text = ""
         loop = asyncio.get_running_loop()
         last_render = last_save = loop.time()
 
         def append_text(text: str) -> None:
-            nonlocal last_render, last_save
-            current_message.content += text
+            nonlocal last_render, last_save, streamed_text
+            streamed_text += text
+            current_message.content = redact_secrets(streamed_text, [api_key])
             now = loop.time()
             if now - last_render >= 0.08:
                 current_view.query_one(Markdown).update(current_message.content)
@@ -641,20 +660,20 @@ class FangerApp(App[None]):
                 ):
                     append_text(chunk)
             else:
-                api_key = os.environ.get(self.config.provider.api_key_env, "")
-                if not api_key:
+                api_key = self._provider_api_key()
+                if not self._provider_configured():
                     raise RuntimeError(
-                        f"Environment variable {self.config.provider.api_key_env} is not set"
+                        "Enter an API key in provider settings or configure a local endpoint."
                     )
                 provider_messages: list[dict[str, object]] = [
                     {
                         "role": "system",
-                        "content": agent_prompt(
+                        "content": redact(agent_prompt(
                             self.project_root,
                             self.mode,
                             self.session.agent,
                             self._tutor_context(),
-                        ),
+                        )),
                     }
                 ]
                 provider_messages.extend(
@@ -666,7 +685,11 @@ class FangerApp(App[None]):
                 tools_allowed = (
                     allow_tools
                     and AGENTS[self.session.agent].tool_access
-                    and self.config.provider.supports_tools is not False
+                    and self.config.provider.supports_tools != "off"
+                    and not (
+                        self.config.provider.supports_tools == "auto"
+                        and self.config.provider.detected_tools is False
+                    )
                 )
                 offered_tools = (
                     TOOL_SCHEMAS if self.mode == "build" else READ_TOOL_SCHEMAS
@@ -696,7 +719,7 @@ class FangerApp(App[None]):
                                 "type": "function",
                                 "function": {
                                     "name": call.name,
-                                    "arguments": call.arguments,
+                                    "arguments": redact(call.arguments),
                                 },
                             }
                             for call in calls
@@ -751,6 +774,7 @@ class FangerApp(App[None]):
                         except asyncio.CancelledError:
                             result = "Cancelled; no action was taken."
                             was_cancelled = True
+                        result = redact(result)
                         tool_message = Message(
                             "tool",
                             f"{call.name}: {result}",
@@ -776,6 +800,7 @@ class FangerApp(App[None]):
                         current_view.query_one(Markdown).update(current_message.content)
                         break
                     current_message = Message("assistant", "")
+                    streamed_text = ""
                     self.session.messages.append(current_message)
                     current_view = MessageView(
                         current_message, self.language, classes="message"
@@ -877,7 +902,8 @@ class FangerApp(App[None]):
             "new": lambda: self.action_new_session(),
             "sessions": lambda: self._switch_session(),
             "models": lambda: self._choose_model(),
-            "provider": lambda: self._switch_provider(argument),
+            "provider": lambda: self._configure_provider() if argument.strip().lower() == "setup" else self._switch_provider(argument),
+            "settings": self._configure_provider,
             "agent": lambda: self._switch_agent(argument),
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
@@ -885,8 +911,8 @@ class FangerApp(App[None]):
             "lessons": self._choose_lesson,
             "lesson": lambda: self._lesson_command(argument),
             "progress": self._show_progress,
-            "assess": lambda: self._record_assessment(argument),
-            "stage": lambda: self._advance_stage(argument),
+            "assess": lambda: self._assess_command(argument),
+            "stage": lambda: self._advance_stage(argument or "next"),
             "quiz": lambda: self._quiz_command(argument),
             "review": self._review_queue,
             "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
@@ -920,13 +946,18 @@ class FangerApp(App[None]):
             "language": lambda: self._switch_language(""),
             "sessions": self._switch_session,
             "model": self._choose_model,
-            "provider": lambda: self._switch_provider(""),
+            "provider": self._configure_provider,
+            "configure-provider": self._configure_provider,
             "agent": lambda: self._switch_agent(""),
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
+            "course": lambda: self._course_command(""),
             "lessons": self._choose_lesson,
+            "lesson": lambda: self._lesson_command(""),
             "progress": self._show_progress,
             "quiz": lambda: self._quiz_command(""),
+            "assess": self._prompt_assessment,
+            "stage": lambda: self._advance_stage("next"),
             "review": self._review_queue,
             "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
             "review-ui": lambda: asyncio.create_task(self._run_project_action("review-ui")),
@@ -979,7 +1010,10 @@ class FangerApp(App[None]):
         if not profiles:
             self.notify("No provider profiles are configured", severity="error")
             return
-        if name in profiles:
+        if name and name not in profiles:
+            self.notify(f"Unknown provider profile: {name}", severity="error")
+            return
+        if name:
             selected = name
         else:
             names = sorted(profiles)
@@ -987,12 +1021,155 @@ class FangerApp(App[None]):
             selected = names[(index + 1) % len(names)]
         self.config.select_provider(selected)
         available_models = self.config.provider.models or self.config.models
-        if self.session.model not in available_models:
+        if self.config.provider.default_model in available_models:
             self.session.model = self.config.provider.default_model
-        self.demo = not bool(os.environ.get(self.config.provider.api_key_env))
+        elif available_models:
+            self.session.model = available_models[0]
+        self.demo = not self._provider_configured()
         self.sessions.save(self.session)
         self._refresh_ui()
         self._save_config()
+
+    def _provider_api_key(self, profile: ProviderProfile | None = None) -> str:
+        selected = profile or self.config.provider
+        profile_name = (
+            self.config.active_provider
+            if selected is self.config.provider
+            else ""
+        )
+        stored_key = self.credentials.get(profile_name) if profile_name else ""
+        return stored_key or os.environ.get(selected.api_key_env, "")
+
+    def _provider_configured(self, profile: ProviderProfile | None = None) -> bool:
+        selected = profile or self.config.provider
+        return (
+            bool(self._provider_api_key(selected))
+            or selected.preset in {"ollama", "lmstudio", "llamacpp"}
+            or is_local_provider_url(selected.base_url)
+        )
+
+    def _configure_provider(self) -> None:
+        profile = self.config.provider
+        self.push_screen(
+            ProviderSetupScreen(
+                self.language,
+                name=self.config.active_provider,
+                base_url=profile.base_url,
+                preset=profile.preset,
+                has_saved_key=bool(self.credentials.get(self.config.active_provider)),
+            ),
+            self._provider_setup_submitted,
+        )
+
+    def _provider_setup_submitted(
+        self,
+        result: tuple[str, str, str, str] | None,
+    ) -> None:
+        if result is None:
+            return
+        name, raw_url, entered_api_key, preset = result
+        try:
+            validate_profile_name(name)
+            base_url = validate_provider_url(raw_url)
+        except ValueError as error:
+            self.notify(f"Invalid provider settings: {error}", severity="error")
+            return
+        if urlsplit(base_url).scheme == "http" and not is_local_provider_url(base_url):
+            self.notify(
+                "Warning: this remote provider uses unencrypted HTTP; its key may be exposed.",
+                severity="warning",
+            )
+        existing_profile = self.config.providers.get(name)
+        profile = ProviderProfile(
+            base_url=base_url,
+            api_key_env=existing_profile.api_key_env if existing_profile else "",
+            default_model="",
+            timeout=120 if preset == "freemodel" else 60,
+            supports_tools="auto",
+            preset=preset,
+        )
+        api_key = (
+            entered_api_key
+            or self.credentials.get(name)
+            or os.environ.get(profile.api_key_env, "")
+        )
+        if not api_key and preset not in {"ollama", "lmstudio", "llamacpp"} and not is_local_provider_url(base_url):
+            self.notify(
+                "Enter an API key to connect to this provider.",
+                severity="warning",
+            )
+            return
+        if entered_api_key:
+            try:
+                self.credentials.set(name, entered_api_key)
+            except (OSError, ValueError) as error:
+                self.notify(
+                    f"Unable to save the API key locally: {redact_secrets(str(error), [entered_api_key])}",
+                    severity="error",
+                )
+                return
+        asyncio.create_task(self._load_provider_models(name, profile, api_key))
+
+    async def _load_provider_models(
+        self,
+        name: str,
+        profile: ProviderProfile,
+        api_key: str,
+    ) -> None:
+        try:
+            result = await probe_provider(profile.base_url, api_key, profile.timeout)
+        except (httpx.HTTPError, ProviderProtocolError) as error:
+            self.notify(
+                f"Unable to list provider models: {redact_secrets(str(error), [api_key])}",
+                severity="error",
+            )
+            self.push_screen(
+                InputModal(t("provider.models.manual", self.language)),
+                lambda model: self._provider_model_selected(
+                    name,
+                    profile,
+                    model.strip() if model else None,
+                ),
+            )
+            return
+        if not result.models:
+            self.notify("The provider returned no models.", severity="error")
+            return
+        profile.models = list(result.models)
+        profile.detected_tools = result.supports_tools
+        self.push_screen(
+            SelectionPalette(
+                t("provider.models.title", self.language),
+                [(model, model) for model in result.models],
+                t("palette.placeholder", self.language),
+            ),
+            lambda model: self._provider_model_selected(name, profile, model),
+        )
+
+    def _provider_model_selected(
+        self,
+        name: str,
+        profile: ProviderProfile,
+        model: str | None,
+    ) -> None:
+        if model is None:
+            return
+        profile.default_model = model
+        if model not in profile.models:
+            profile.models.append(model)
+        try:
+            self.config.providers[name] = profile
+            self.config.select_provider(name)
+        except (ValueError, KeyError) as error:
+            self.notify(f"Unable to save provider settings: {redact(str(error))}", severity="error")
+            return
+        self.session.model = model
+        self.demo = False
+        self.sessions.save(self.session)
+        if not self._save_config():
+            return
+        self._refresh_ui()
+        self.notify(t("provider.connected", self.language, name=name, model=model))
 
     def _switch_agent(self, name: str) -> None:
         if name not in AGENTS:
@@ -1172,6 +1349,18 @@ class FangerApp(App[None]):
                 mastery=f"{progress.mastery_score:.0%}" if progress.mastery_score is not None else "—",
                 days=progress.interval_days,
             )
+        )
+
+    def _assess_command(self, value: str) -> None:
+        if value.strip():
+            self._record_assessment(value)
+        else:
+            self._prompt_assessment()
+
+    def _prompt_assessment(self) -> None:
+        self.push_screen(
+            InputModal(t("tutor.assessment.prompt", self.language)),
+            lambda value: self._record_assessment(value or ""),
         )
 
     def _quiz_command(self, argument: str) -> None:
@@ -1370,10 +1559,10 @@ class FangerApp(App[None]):
 
     async def _probe_provider(self) -> None:
         profile = self.config.provider
-        api_key = os.environ.get(profile.api_key_env, "")
-        if not api_key:
+        api_key = self._provider_api_key(profile)
+        if not self._provider_configured(profile):
             self.notify(
-                f"Set {profile.api_key_env} before probing this provider",
+                "Configure a provider with Ctrl+P > Configure provider first.",
                 severity="warning",
             )
             return
@@ -1386,7 +1575,7 @@ class FangerApp(App[None]):
             )
             return
         profile.models = list(result.models)
-        profile.supports_tools = result.supports_tools
+        profile.detected_tools = result.supports_tools
         if self.session.model not in profile.models and profile.models:
             self.session.model = profile.default_model if profile.default_model in profile.models else profile.models[0]
         self.sessions.save(self.session)
@@ -1439,11 +1628,26 @@ class FangerApp(App[None]):
 
     def _choose_model(self) -> None:
         models = self.config.provider.models or self.config.models
-        if models:
-            index = models.index(self.session.model) if self.session.model in models else -1
-            self.session.model = models[(index + 1) % len(models)]
-            self._refresh_ui()
-            self.sessions.save(self.session)
+        if not models:
+            self.notify("No models are available. Configure or probe a provider first.", severity="warning")
+            return
+        self.push_screen(
+            SelectionPalette(
+                t("provider.models.title", self.language),
+                [(model, model) for model in models],
+                t("palette.placeholder", self.language),
+            ),
+            self._model_selected,
+        )
+
+    def _model_selected(self, model: str | None) -> None:
+        if model is None:
+            return
+        self.session.model = model
+        self.config.provider.default_model = model
+        self.sessions.save(self.session)
+        self._refresh_ui()
+        self._save_config()
 
     def _rename_session(self) -> None:
         self.push_screen(InputModal("Rename session", self.session.title), self._renamed)
@@ -1491,7 +1695,12 @@ class FangerApp(App[None]):
             self.notify("Session export is available only in Build mode", severity="warning")
             return
         target = self.project_root / f"fanger-session-{self.session.id[:8]}.md"
-        body = "\n\n".join(f"## {item.role.title()}\n\n{item.content}" for item in self.session.messages)
+        body = redact(
+            "\n\n".join(
+                f"## {item.role.title()}\n\n{item.content}"
+                for item in self.session.messages
+            )
+        )
         try:
             target = ProjectTools(self.project_root).sandbox.resolve(
                 target.name,
@@ -1582,7 +1791,7 @@ class FangerApp(App[None]):
                 stderr=asyncio.subprocess.STDOUT,
             )
             output, _ = await asyncio.wait_for(process.communicate(), timeout=60)
-            result = output.decode(errors="replace")[:20_000]
+            result = redact(output.decode(errors="replace")[:20_000])
             if not self.session.messages:
                 self.query_one("#home").add_class("hidden")
                 self.query_one("#session-view").remove_class("hidden")
@@ -1600,14 +1809,20 @@ class FangerApp(App[None]):
                 await process.wait()
             self.notify("Command timed out after 60 seconds", severity="error")
         except OSError as error:
-            self.notify(f"Command failed: {error}", severity="error")
+            self.notify(f"Command failed: {redact(str(error))}", severity="error")
 
     def _load_history(self) -> list[str]:
         return self.history_store.load()
 
-    def _save_config(self) -> None:
-        if self._persist_config:
+    def _save_config(self) -> bool:
+        if not self._persist_config:
+            return True
+        try:
             self.config.save()
+        except OSError as error:
+            self.notify(f"Unable to save configuration: {error}", severity="error")
+            return False
+        return True
 
     async def on_directory_tree_file_selected(self, event: DirectoryTree.FileSelected) -> None:
         """Open a selected project file in a read-only viewer."""
@@ -1626,6 +1841,15 @@ class FangerApp(App[None]):
             self.push_screen(FileViewerScreen(path, content))
         except (OSError, UnicodeError) as error:
             self.notify(f"Unable to read file: {error}", severity="error")
+
+
+def is_local_provider_url(base_url: str) -> bool:
+    """Return whether a provider URL targets a loopback host."""
+    try:
+        host = (urlsplit(base_url).hostname or "").casefold()
+    except ValueError:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1"}
 
 
 class InputModal(ModalScreen[str | None]):

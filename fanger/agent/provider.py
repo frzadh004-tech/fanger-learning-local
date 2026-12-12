@@ -65,7 +65,7 @@ async def stream_events(
             async with client.stream(
                 "POST",
                 url,
-                headers={"Authorization": f"Bearer {api_key}"},
+                headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
                 json=payload,
             ) as response:
                 if response.status_code == 429 or response.status_code >= 500:
@@ -160,7 +160,7 @@ async def probe_provider(
     async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
         response = await client.get(
             f"{base_url.rstrip('/')}/models",
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
         )
         response.raise_for_status()
     try:

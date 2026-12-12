@@ -179,8 +179,7 @@ python -m fanger
 In Termux, install Termux:Style and choose a font with Persian glyphs for the
 best Persian display. Text rendering and bidirectional shaping depend on the
 terminal font and optional shaping packages. Configure an OpenAI-compatible
-endpoint in `~/.config/fanger/config.toml` and set the environment variable
-named by `provider.api_key_env` to leave demo mode. Project-local shell input
+endpoint from the command palette to leave demo mode. Project-local shell input
 (`! command`) requires an explicit one-time approval and is disabled in Plan
 mode. File operations are confined to the opened project root.
 
@@ -192,32 +191,34 @@ switching, project analysis, shell commands, editing, export, and project setup
 are restricted to Build. Plan offers read-only model tools; proposed writes and
 shell commands require explicit approval before execution.
 
-The default provider profile is OpenAI-compatible. Its settings live in
-`~/.config/fanger/config.toml`; secrets are read from the environment, not the
-config file. For example, to add a local OpenAI-compatible endpoint, edit the
-generated config:
+The default provider profile is Freemodel at `https://freemodel.in/v1`. Press
+`Ctrl+P`, choose **Configure provider and API key**, enter a profile name and
+API base URL, paste the API key into the masked key field, and choose a model
+from the provider's `/models` response. The key is saved separately in
+`~/.config/fanger/credentials.json` with owner-only file permissions; it is not
+written to the TOML config, session, or prompt history. Leave the key field
+blank when reconnecting to keep the saved key. For local inference, use the
+Ollama (`http://localhost:11434/v1`) or LM Studio
+(`http://localhost:1234/v1`) preset; local endpoints may omit the API key.
+Remote endpoints require HTTPS.
+
+The TOML config holds provider names, API base URLs, model lists, and settings,
+but never contains a key value. Existing profiles that specify an environment
+variable continue to use it as a fallback. For users who prefer manual
+endpoint setup, a local profile can also be added to the TOML file:
 
 ```toml
 active_provider = "local"
 
 [providers.local]
 base_url = "http://127.0.0.1:1234/v1"
-api_key_env = "FANGER_LOCAL_API_KEY"
 default_model = "your-model-id"
 timeout = 60
 ```
 
-Set the matching environment variable before launching, even if the local
-server accepts a placeholder key:
-
-```sh
-export FANGER_LOCAL_API_KEY=local
-python -m fanger
-```
-
-Use `/provider` to cycle configured profiles, `/provider local` to select one,
-`/probe` to test the active endpoint and discover models, and `/models` to pick
-a model. Without the active profile's key, deterministic offline demo
+Use `/provider setup` or the command palette to add a profile, `/provider
+local` to select one, `/probe` to refresh its model list, and `/models` to pick
+a model. Without a configured endpoint and key, deterministic offline demo
 responses are used. The demo mode does not contact a provider or modify files.
 
 Tutor courses and progress are stored in a separate versioned SQLite database

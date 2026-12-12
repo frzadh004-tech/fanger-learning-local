@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from fanger.agent.redaction import redact
 from fanger.paths import data_dir
 
 
@@ -50,7 +51,12 @@ class SessionStore:
         """Atomically persist a session."""
         target = self.directory / f"{session.id}.json"
         temporary = target.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(asdict(session), ensure_ascii=False, indent=2), encoding="utf-8")
+        data = asdict(session)
+        data["title"] = redact(session.title)
+        for item in data["messages"]:
+            item["content"] = redact(item["content"])
+            item["details"] = redact(item["details"])
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         if os.name == "posix":
             temporary.chmod(0o600)
         temporary.replace(target)
@@ -59,6 +65,10 @@ class SessionStore:
         """Load a session by id."""
         data = json.loads((self.directory / f"{session_id}.json").read_text(encoding="utf-8"))
         data["messages"] = [Message(**message) for message in data.get("messages", [])]
+        data["title"] = redact(data.get("title", "New session"))
+        for message in data["messages"]:
+            message.content = redact(message.content)
+            message.details = redact(message.details)
         return Session(**data)
 
     def all(self, project_root: str | None = None) -> list[Session]:

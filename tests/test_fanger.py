@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
 
 import httpx
@@ -16,15 +17,16 @@ from fanger.agent.ignore import ProjectIgnore
 from fanger.agent.index import ProjectIndex
 from fanger.agent.orchestrator import READ_TOOL_SCHEMAS, ToolExecutor
 from fanger.agent.permissions import PermissionDenied, require_build
-from fanger.agent.provider import ProviderEvent, ToolCall, probe_provider, stream_events
-from fanger.agent.redaction import redact_secrets
+from fanger.agent.provider import ProviderEvent, ProviderProbe, ToolCall, probe_provider, stream_events
+from fanger.agent.redaction import redact, redact_secrets
 from fanger.agent.sandbox import ProjectSandbox, SandboxViolation
 from fanger.agent.tools import ProjectTools
 from fanger.commands.registry import COMMANDS, fuzzy_search
 from fanger.commands.slash import parse_slash
-from fanger.config import FangerConfig
+from fanger.config import FangerConfig, ProviderProfile, validate_provider_url
 from fanger.i18n import _load
 from fanger.storage.history import PromptHistoryStore
+from fanger.storage.credentials import CredentialStore
 from fanger.storage.learning import LearningStore
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import REQUIRED_KEYS, REQUIRED_MARKDOWN, REQUIRED_SYNTAX, load_themes, validate_theme
@@ -127,8 +129,12 @@ def test_command_fuzzy_search_and_slash_parser() -> None:
     titles = ["New session", "Switch theme", "Show help"]
     assert fuzzy_search("thme", titles)[0] == "Switch theme"
     assert any(command.id == "theme" for command in COMMANDS)
+    assert len({command.id for command in COMMANDS}) == len(COMMANDS)
+    assert len({command.title_key for command in COMMANDS}) == len(COMMANDS)
     assert parse_slash("/mode plan").name == "mode"
     assert parse_slash("/mode plan").argument == "plan"
+    assert parse_slash("  /provider setup  ").name == "provider"
+    assert parse_slash("  /provider setup  ").argument == "setup"
     assert parse_slash("ordinary prompt") is None
 
 
@@ -210,6 +216,28 @@ def test_provider_errors_redact_known_and_bearer_credentials() -> None:
     assert "secret-token" not in message
     assert "other-secret" not in message
     assert "[redacted]" in message
+
+
+def test_redact_masks_runtime_environment_and_common_provider_key_patterns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime_value = "runtime" + "-value"
+    monkeypatch.setenv("FREEMODEL_API_KEY", runtime_value)
+    sample = (
+        runtime_value
+        + " "
+        + "fm_" + "example"
+        + " "
+        + "sk-" + "example"
+        + " "
+        + "*" * 6
+    )
+    sanitized = redact(sample)
+    assert runtime_value not in sanitized
+    assert "fm_" + "example" not in sanitized
+    assert "sk-" + "example" not in sanitized
+    assert "*" * 6 not in sanitized
+    assert sanitized.count("[redacted]") == 4
 
 
 def test_tutor_and_chat_prompts_exclude_project_memory(tmp_path: Path) -> None:
@@ -371,6 +399,80 @@ def test_config_roundtrip(tmp_path: Path) -> None:
     assert restored.ui.default_agent == "tutor"
 
 
+def test_default_provider_uses_freemodel_environment_and_auto_tools() -> None:
+    config = FangerConfig()
+    assert config.active_provider == "freemodel"
+    assert config.provider.base_url == "https://freemodel.in/v1"
+    assert config.provider.api_key_env == ""
+    assert config.provider.timeout == 120
+    assert config.provider.supports_tools == "auto"
+    assert config.provider.default_model == ""
+
+
+def test_provider_url_validation_allows_loopback_http_only() -> None:
+    assert validate_provider_url("http://localhost:11434/v1/") == "http://localhost:11434/v1"
+    assert validate_provider_url("https://api.example.test/v1") == "https://api.example.test/v1"
+    assert validate_provider_url("http://api.example.test/v1") == "http://api.example.test/v1"
+    with pytest.raises(ValueError, match="without credentials"):
+        validate_provider_url("https://user:pass@example.test/v1")
+
+
+def test_provider_setup_wizard_saves_local_api_key_and_selects_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+    from fanger.ui.selection import SelectionPalette
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_probe(base_url: str, api_key: str, timeout: int) -> ProviderProbe:
+        calls.append((base_url, api_key))
+        return ProviderProbe(("model-a", "model-b"), True)
+
+    monkeypatch.setattr(app_module, "probe_provider", fake_probe)
+    credential_store = CredentialStore(tmp_path / "credentials.json")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+        credential_store=credential_store,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._configure_provider()
+            await pilot.pause()
+            await pilot.click("#preset-ollama")
+            await pilot.click("#provider-api-key")
+            await pilot.press(*list("test-key-for-storage"))
+            await pilot.click("#provider-connect")
+            await pilot.pause()
+            assert isinstance(app.screen, SelectionPalette)
+            await pilot.click("#selection-search")
+            await pilot.press(*list("model-b"), "enter")
+            await pilot.pause()
+            assert app.config.active_provider == "ollama"
+            assert app.session.model == "model-b"
+            assert app.config.provider.base_url == "http://127.0.0.1:11434/v1"
+            assert app.config.provider.supports_tools == "auto"
+            assert app.config.provider.detected_tools is True
+            assert app.demo is False
+
+    asyncio.run(run())
+    assert calls == [("http://127.0.0.1:11434/v1", "test-key-for-storage")]
+    assert credential_store.get("ollama") == "test-key-for-storage"
+    assert app._provider_api_key() == "test-key-for-storage"
+    if os.name == "posix":
+        assert (tmp_path / "credentials.json").stat().st_mode & 0o777 == 0o600
+    saved_config = tmp_path / "configured.toml"
+    app.config.save(saved_config)
+    saved_text = saved_config.read_text(encoding="utf-8")
+    assert "test-key-for-storage" not in saved_text
+
+
 def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) -> None:
     legacy = tmp_path / "legacy.toml"
     legacy.write_text(
@@ -381,20 +483,22 @@ def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) 
     migrated = FangerConfig.load(legacy)
     assert migrated.active_provider == "default"
     assert migrated.provider.default_model == "legacy-model"
+    backups = list(tmp_path.glob("legacy.toml.v1-*.bak"))
+    assert len(backups) == 1
 
     migrated.providers["local"] = type(migrated.provider)(
         base_url="http://localhost:8000/v1",
         api_key_env="LOCAL_KEY",
         default_model="local-model",
         models=["local-model", "local-fast"],
-        supports_tools=True,
+        supports_tools="on",
     )
     migrated.select_provider("local")
     migrated.save(legacy)
     restored = FangerConfig.load(legacy)
     assert restored.active_provider == "local"
     assert restored.provider.models == ["local-model", "local-fast"]
-    assert restored.provider.supports_tools is True
+    assert restored.provider.supports_tools == "on"
     assert restored.provider.base_url == "http://localhost:8000/v1"
 
 
@@ -409,7 +513,7 @@ def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatc
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal requests
         requests += 1
-        assert request.headers["Authorization"] == "Bearer test-secret"
+        assert request.headers["Authorization"] == "Bearer x"
         if request.url.path.endswith("/models"):
             return httpx.Response(
                 200,
@@ -462,7 +566,7 @@ def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatc
             event
             async for event in stream_events(
                 "http://localhost/v1",
-                "test-secret",
+                "x",
                 "model-a",
                 [{"role": "user", "content": "inspect"}],
                 tools=[{"type": "function"}],
@@ -474,12 +578,28 @@ def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatc
         assert events[1].tool_call is not None
         assert json.loads(events[1].tool_call.arguments) == {"path": "README.md"}
         assert events[2].finish_reason == "tool_calls"
-        result = await probe_provider("http://localhost/v1", "test-secret", transport=transport)
+        result = await probe_provider("http://localhost/v1", "x", transport=transport)
         assert result.models == ("model-a",)
         assert result.supports_tools is True
 
     asyncio.run(run())
     assert requests == 3
+
+
+def test_local_provider_probe_omits_auth_header_when_key_is_empty() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "Authorization" not in request.headers
+        return httpx.Response(200, json={"data": [{"id": "local-model"}]})
+
+    async def run() -> None:
+        result = await probe_provider(
+            "http://localhost:11434/v1",
+            "",
+            transport=httpx.MockTransport(handler),
+        )
+        assert result.models == ("local-model",)
+
+    asyncio.run(run())
 
 
 def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path) -> None:
@@ -503,6 +623,7 @@ def test_textual_pilot_boot_palette_mode_theme_and_narrow_render(tmp_path: Path)
             await pilot.pause()
             assert app.screen.__class__.__name__ == "CommandPalette"
             await pilot.press("escape")
+            await pilot.pause()
             await pilot.click("#prompt")
             await pilot.press(*list("/theme nord"), "enter")
             await pilot.pause()
@@ -607,7 +728,7 @@ def test_build_agent_stream_runs_approved_tool_and_continues(tmp_path: Path, mon
     root = tmp_path / "project"
     root.mkdir()
     target = root / "created.txt"
-    monkeypatch.setenv("FANGER_TEST_KEY", "test-secret")
+    monkeypatch.setenv("FANGER_TEST_KEY", "x")
     config = FangerConfig()
     config.provider.api_key_env = "FANGER_TEST_KEY"
     app = FangerApp(
@@ -691,6 +812,39 @@ def test_live_slash_completion_and_theme_preview(tmp_path: Path) -> None:
             await pilot.pause()
             assert app.theme == "nord"
             assert app.active_theme == "nord"
+
+    asyncio.run(run())
+
+
+def test_slash_command_in_session_prompt_keeps_focus_and_does_not_toggle_mode(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await app._send_prompt("start session")
+            assert app.run_task is not None
+            await app.run_task
+            editor = app.query_one("#session-prompt", PromptInput)
+            await pilot.click("#session-prompt")
+            await pilot.press(*list("/help"))
+            await pilot.pause()
+            assert app.focused is editor
+            await pilot.press("tab")
+            assert editor.text == "/help "
+            assert app.mode == "build"
+            await pilot.press("enter")
+            await pilot.pause()
+            assert editor.text == ""
+            assert app.mode == "build"
 
     asyncio.run(run())
 

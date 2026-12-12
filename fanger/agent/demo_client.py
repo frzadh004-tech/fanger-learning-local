@@ -71,8 +71,8 @@ async def respond(
         response = (
             "## Demo mode\n\n"
             "I can help inspect your project once a provider is configured. "
-            "No files were changed. Set the environment variable named in "
-            "`~/.config/fanger/config.toml` to enable the connected assistant."
+            "No files were changed. Add an API key in provider settings to enable "
+            "the connected assistant."
         )
     else:
         response = (

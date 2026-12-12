@@ -4,17 +4,32 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+import os
 
 
 _BEARER = re.compile(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]+")
 _KEY_VALUE = re.compile(
     r"(?i)\b(api[_-]?key|access[_-]?token|authorization)(\s*[:=]\s*)[^\s,;]+"
 )
+_KNOWN_KEY = re.compile(r"\b(?:fm_\w+|sk-\w+)\b")
+_MASKED_KEY = re.compile(r"\*{6,}")
 
 
-def redact_secrets(message: str, secrets: Iterable[str] = ()) -> str:
-    """Remove known credentials and common credential-shaped values."""
+def redact(text: str) -> str:
+    """Remove active environment credentials and common API-key patterns."""
+    current_values = [
+        value
+        for name, value in os.environ.items()
+        if name.endswith("_API_KEY") and value
+    ]
+    return redact_secrets(text, current_values)
+
+
+def redact_secrets(text: str, secrets: Iterable[str] = ()) -> str:
+    """Remove supplied credentials and common API-key patterns."""
     for secret in sorted((value for value in secrets if value), key=len, reverse=True):
-        message = message.replace(secret, "[redacted]")
-    message = _BEARER.sub(r"\1 [redacted]", message)
-    return _KEY_VALUE.sub(r"\1\2[redacted]", message)
+        text = text.replace(secret, "[redacted]")
+    text = _KNOWN_KEY.sub("[redacted]", text)
+    text = _MASKED_KEY.sub("[redacted]", text)
+    text = _BEARER.sub(r"\1 [redacted]", text)
+    return _KEY_VALUE.sub(r"\1\2[redacted]", text)
