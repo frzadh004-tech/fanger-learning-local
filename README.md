@@ -249,8 +249,12 @@ or completes a slash command, `Ctrl+J` inserts a newline, and `Esc` cancels
 generation or closes a dialog. Slash commands include `/new`,
 `/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`, `/course`,
 `/lessons`, `/lesson`, `/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
-`/analyze`, `/review-ui`, `/theme`, `/lang`, `/mode`, `/undo`, `/share`, `/init`,
-`/help`, and `/exit`.
+`/analyze`, `/review-ui`, `/theme`, `/lang`, `/mode`, `/think`, `/cd [path]`,
+`/undo`, `/share`, `/init`, `/help`, and `/exit`. `/think` toggles the animated
+response indicator (it does not expose private model reasoning); `/cd` accepts
+an absolute or current-project-relative folder path and switches to a fresh
+conversation rooted there. Reported input/output token usage appears in the
+status bar and is saved with each session.
 
 Run Python tests with:
 

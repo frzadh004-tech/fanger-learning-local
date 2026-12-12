@@ -218,6 +218,54 @@ def test_provider_errors_redact_known_and_bearer_credentials() -> None:
     assert "[redacted]" in message
 
 
+def test_tutor_prompt_starts_from_goal_when_course_has_no_lesson(tmp_path: Path) -> None:
+    prompt = agent_prompt(
+        tmp_path,
+        "build",
+        "tutor",
+        "Course: English\nLanguage: en\nDifficulty: beginner",
+    )
+    assert "treat the user's message as their learning goal" in prompt
+    assert "do not block on lesson selection" in prompt
+
+
+def test_provider_timeout_error_is_not_rendered_blank(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    async def timeout_stream(*args: object, **kwargs: object):
+        raise httpx.ReadTimeout("")
+        yield  # Make this an async generator.
+
+    monkeypatch.setattr(app_module, "stream_events", timeout_stream)
+    monkeypatch.setenv("FANGER_TEST_API_KEY", "local-test-key")
+    config = FangerConfig()
+    config.provider.api_key_env = "FANGER_TEST_API_KEY"
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+        credential_store=CredentialStore(tmp_path / "credentials.json"),
+    )
+    app.session.model = "test-model"
+
+    async def run() -> None:
+        async with app.run_test():
+            await app._send_prompt("i need learn english")
+            assert app.run_task is not None
+            await app.run_task
+            response = app.session.messages[-1].content
+            assert "Request failed (ReadTimeout)" in response
+            assert "provider timed out" in response.lower()
+            assert "Request failed: ``" not in response
+
+    asyncio.run(run())
+
+
 def test_redact_masks_runtime_environment_and_common_provider_key_patterns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -555,8 +603,13 @@ def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatc
         body = (
             f"data: {json.dumps(first)}\n\n"
             f"data: {json.dumps(second)}\n\n"
+            f"data: {json.dumps({'choices': [], 'usage': {'prompt_tokens': 12, 'completion_tokens': 3, 'total_tokens': 15}})}\n\n"
             "data: [DONE]\n\n"
         )
+        if request.url.path.endswith("/chat/completions"):
+            assert request.read()
+            payload = json.loads(request.content)
+            assert payload["stream_options"] == {"include_usage": True}
         return httpx.Response(200, text=body)
 
     transport = httpx.MockTransport(handler)
@@ -578,6 +631,11 @@ def test_provider_stream_assembles_tool_call_deltas_and_probes_models(monkeypatc
         assert events[1].tool_call is not None
         assert json.loads(events[1].tool_call.arguments) == {"path": "README.md"}
         assert events[2].finish_reason == "tool_calls"
+        assert events[2].usage == {
+            "prompt_tokens": 12,
+            "completion_tokens": 3,
+            "total_tokens": 15,
+        }
         result = await probe_provider("http://localhost/v1", "x", transport=transport)
         assert result.models == ("model-a",)
         assert result.supports_tools is True
@@ -769,6 +827,153 @@ def test_build_agent_stream_runs_approved_tool_and_continues(tmp_path: Path, mon
             assert calls == 2
             assert any(item.role == "tool" for item in app.session.messages)
             assert app.session.messages[-1].content == "The approved file is ready."
+
+    asyncio.run(run())
+
+
+def test_course_slash_completion_opens_course_title_prompt(tmp_path: Path) -> None:
+    from fanger.app import FangerApp, InputModal
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.click("#prompt")
+            await pilot.press(*list("/course"))
+            await pilot.pause()
+            assert app.slash_candidates["prompt"][:2] == ["/course", "/courses"]
+            await pilot.press("tab")
+            assert app.query_one("#prompt", PromptInput).text == "/course "
+            await pilot.press(*list("new"), "enter")
+            await pilot.pause()
+            assert isinstance(app.screen, InputModal)
+            await pilot.press(*list("Python from zero"), "enter")
+            await pilot.pause()
+            assert learning.courses()[0].title == "Python from zero"
+            assert app.session.agent == "tutor"
+
+    asyncio.run(run())
+    learning.close()
+
+
+def test_thinking_command_toggles_animated_response_indicator(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    async def delayed_demo(*args: object, **kwargs: object):
+        await asyncio.sleep(0.25)
+        yield "A response"
+
+    monkeypatch.setattr(app_module, "demo_respond", delayed_demo)
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test():
+            await app._send_prompt("hello")
+            indicator = app.query_one("#thinking-indicator")
+            assert not indicator.has_class("hidden")
+            app._run_slash("think", "")
+            assert indicator.has_class("hidden")
+            app._run_slash("think", "")
+            assert not indicator.has_class("hidden")
+            assert app.run_task is not None
+            await app.run_task
+            assert indicator.has_class("hidden")
+
+    asyncio.run(run())
+
+
+def test_cd_command_replaces_workspace_tree_and_starts_fresh_session(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp, InputModal
+    from fanger.ui.file_tree import ProjectTree
+
+    root = tmp_path / "old-project"
+    target = tmp_path / "new-project"
+    root.mkdir()
+    target.mkdir()
+    (target / "visible.txt").write_text("new workspace", encoding="utf-8")
+    sessions = SessionStore(tmp_path / "sessions")
+    app = FangerApp(
+        root,
+        config=FangerConfig(),
+        session_store=sessions,
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    old_session_id = app.session.id
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._run_slash("cd", "")
+            assert isinstance(app.screen, InputModal)
+            await pilot.pause()
+            await pilot.click("#modal-input")
+            await pilot.press(*list(str(target)), "enter")
+            await pilot.pause(0.25)
+            assert app.project_root == target
+            assert app.session.project_root == str(target)
+            assert app.session.id != old_session_id
+            assert app.query_one("#file-tree", ProjectTree).path == target
+            assert old_session_id in {item.id for item in sessions.all(str(root))}
+            assert not sessions.all(str(target))[0].messages
+
+    asyncio.run(run())
+
+
+def test_reported_provider_usage_is_accumulated_and_persisted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    async def fake_stream(*args: object, **kwargs: object):
+        yield ProviderEvent("text", text="answer")
+        yield ProviderEvent(
+            "done",
+            usage={"prompt_tokens": 23, "completion_tokens": 7, "total_tokens": 30},
+        )
+
+    monkeypatch.setattr(app_module, "stream_events", fake_stream)
+    monkeypatch.setenv("FANGER_USAGE_TEST_KEY", "local-test-key")
+    config = FangerConfig()
+    config.provider.api_key_env = "FANGER_USAGE_TEST_KEY"
+    sessions = SessionStore(tmp_path / "sessions")
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=sessions,
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test():
+            await app._send_prompt("count tokens")
+            assert app.run_task is not None
+            await app.run_task
+            assert app.session.prompt_tokens == 23
+            assert app.session.completion_tokens == 7
+            assert app.session.usage_reported
+            restored = sessions.load(app.session.id)
+            assert restored.prompt_tokens == 23
+            assert restored.completion_tokens == 7
+            assert "23" in app.query_one("#status").render().plain
+            assert "7" in app.query_one("#context-usage").render().plain
 
     asyncio.run(run())
 

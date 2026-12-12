@@ -38,6 +38,9 @@ class Session:
     lesson_id: str | None = None
     messages: list[Message] = field(default_factory=list)
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    usage_reported: bool = False
 
 
 class SessionStore:

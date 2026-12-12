@@ -86,6 +86,7 @@ class FangerApp(App[None]):
     #session-view { height: 1fr; }
     #session-heading { height: 1; color: $text-muted; }
     #messages { height: 1fr; padding: 1 0; }
+    #thinking-indicator { height: 1; color: $secondary; padding-left: 2; }
     .message { margin: 1 0; padding: 0 1; }
     .message-bar { color: $primary; width: 2; }
     .message-label { color: $primary; }
@@ -149,6 +150,8 @@ class FangerApp(App[None]):
         self.tree_visible = True
         self.demo = not self._provider_configured()
         self.run_task: asyncio.Task[None] | None = None
+        self.show_thinking = True
+        self.thinking_frame = 0
         self.edit_history = EditHistory()
         self.approved_session_edits: set[str] = set()
         self.quit_pressed_at = 0.0
@@ -205,6 +208,7 @@ class FangerApp(App[None]):
         self._refresh_ui()
         self._apply_responsive_layout()
         self.query_one("#prompt", PromptInput).focus()
+        self.thinking_timer = self.set_interval(0.12, self._animate_thinking)
         if self.history_load_error:
             self.notify(f"Unable to load prompt history: {self.history_load_error}", severity="error")
 
@@ -246,6 +250,8 @@ class FangerApp(App[None]):
             if command.slash and command.slash.split()[0].casefold().startswith("/" + token)
         ]
         matches = list(dict.fromkeys(matches))[:5]
+        if token:
+            matches.sort(key=lambda command: command.casefold() != f"/{token}")
         editor_id = event.text_area.id or ""
         if self.slash_candidates.get(editor_id) != matches:
             self.slash_selection[editor_id] = 0
@@ -262,6 +268,7 @@ class FangerApp(App[None]):
         else:
             target.add_class("hidden")
     def on_unmount(self) -> None:
+        self.thinking_timer.stop()
         self.learning.close()
 
     def on_resize(self, event: events.Resize) -> None:
@@ -319,7 +326,13 @@ class FangerApp(App[None]):
         )
         self.query_one("#tip", Static).update("  ·  ".join(tips))
         self.query_one("#status", StatusBar).update_status(
-            self.project_root, self.language, self.active_theme, mode
+            self.project_root,
+            self.language,
+            self.active_theme,
+            mode,
+            self.session.prompt_tokens,
+            self.session.completion_tokens,
+            self.session.usage_reported,
         )
         self.query_one("#sidebar-session", Static).update(self.session.title)
         self.query_one("#sidebar-mode", Static).update(f"Mode · {mode}")
@@ -334,6 +347,17 @@ class FangerApp(App[None]):
             except KeyError:
                 course_label = "Selected course is unavailable"
         self.query_one("#sidebar-course", Static).update(f"Course · {course_label}")
+        usage_text = (
+            t(
+                "status.tokens",
+                self.language,
+                prompt=f"{self.session.prompt_tokens:,}",
+                completion=f"{self.session.completion_tokens:,}",
+            )
+            if self.session.usage_reported
+            else t("status.tokens.unavailable", self.language)
+        )
+        self.query_one("#context-usage", Static).update(usage_text)
         changed_files = (
             "\n".join(Path(path).name for path in self.edit_history.paths)
             if self.session.agent == "build"
@@ -389,6 +413,29 @@ class FangerApp(App[None]):
             return
         self.tree_visible = not self.tree_visible
         self.query_one("#file-tree").display = self.tree_visible
+
+    def _animate_thinking(self) -> None:
+        if not self.is_mounted:
+            return
+        widgets = list(self.screen_stack[0].query("#thinking-indicator"))
+        if not widgets:
+            return
+        widget = widgets[0]
+        running = self.run_task is not None and not self.run_task.done()
+        if not self.show_thinking or not running:
+            widget.add_class("hidden")
+            return
+        frames = ("|", "/", "-", "\\")
+        frame = frames[self.thinking_frame % len(frames)]
+        self.thinking_frame += 1
+        widget.update(f"[cyan]{frame}[/] {t('thinking.active', self.language)}")
+        widget.remove_class("hidden")
+
+    def _toggle_thinking(self) -> None:
+        self.show_thinking = not self.show_thinking
+        self._animate_thinking()
+        key = "thinking.visible" if self.show_thinking else "thinking.hidden"
+        self.notify(t(key, self.language))
 
     def action_toggle_mode(self) -> None:
         """Toggle between permissioned Build and read-only Plan modes."""
@@ -614,6 +661,8 @@ class FangerApp(App[None]):
         self.run_task = asyncio.create_task(
             self._stream_answer(agent_prompt or prompt, assistant, assistant_view, allow_tools)
         )
+        self.run_task.add_done_callback(lambda _: self._animate_thinking())
+        self._animate_thinking()
 
     def _record_prompt_history(self, prompt: str) -> None:
         try:
@@ -709,6 +758,15 @@ class FangerApp(App[None]):
                             append_text(event.text)
                         elif event.kind == "tool_call" and event.tool_call is not None:
                             calls.append(event.tool_call)
+                        elif event.kind == "done" and event.usage is not None:
+                            self.session.prompt_tokens += event.usage.get("prompt_tokens", 0)
+                            self.session.completion_tokens += event.usage.get(
+                                "completion_tokens",
+                                0,
+                            )
+                            self.session.usage_reported = True
+                            self.sessions.save(self.session)
+                            self._refresh_ui()
                     if not calls:
                         break
                     current_message.kind = "tool_calls"
@@ -815,11 +873,21 @@ class FangerApp(App[None]):
             self.sessions.save(self.session)
             raise
         except (httpx.HTTPError, ProviderProtocolError, OSError, ValueError, RuntimeError) as error:
+            detail = redact_secrets(str(error), [api_key]).strip()
+            if isinstance(error, httpx.TimeoutException):
+                detail = (
+                    "The provider timed out. Check your internet connection and "
+                    "provider availability, then try again."
+                )
+            elif not detail:
+                detail = type(error).__name__
             current_message.content += (
-                f"\n\nRequest failed: `{redact_secrets(str(error), [api_key])}`"
+                f"\n\nRequest failed ({type(error).__name__}): `{detail}`"
             )
             current_view.query_one(Markdown).update(current_message.content)
             self.sessions.save(self.session)
+        finally:
+            self._animate_thinking()
 
     def _provider_message(self, message: Message) -> dict[str, object] | None:
         if message.kind == "tool_calls":
@@ -908,6 +976,8 @@ class FangerApp(App[None]):
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
             "course": lambda: self._course_command(argument),
+            "cd": lambda: self._cd_command(argument),
+            "think": self._toggle_thinking,
             "lessons": self._choose_lesson,
             "lesson": lambda: self._lesson_command(argument),
             "progress": self._show_progress,
@@ -952,6 +1022,8 @@ class FangerApp(App[None]):
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
             "course": lambda: self._course_command(""),
+            "cd": lambda: self._cd_command(""),
+            "think": self._toggle_thinking,
             "lessons": self._choose_lesson,
             "lesson": lambda: self._lesson_command(""),
             "progress": self._show_progress,
@@ -972,6 +1044,89 @@ class FangerApp(App[None]):
         action = actions.get(command.id)
         if action:
             action()
+
+    def _cd_command(self, argument: str = "") -> None:
+        path = argument.strip()
+        if not path:
+            self.push_screen(
+                InputModal(t("workspace.cd.prompt", self.language)),
+                self._cd_submitted,
+            )
+            return
+        self._cd_submitted(path)
+
+    def _cd_submitted(self, path: str | None) -> None:
+        if path and path.strip():
+            asyncio.create_task(self._change_directory(path.strip()))
+
+    async def _change_directory(self, path_value: str) -> None:
+        if self.run_task is not None and not self.run_task.done():
+            self.notify(t("workspace.cd.busy", self.language), severity="warning")
+            return
+        raw_path = path_value.strip()
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in {"'", '"'}:
+            raw_path = raw_path[1:-1]
+        candidate = Path(raw_path).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.project_root / candidate
+        try:
+            target = candidate.resolve(strict=True)
+            if not target.is_dir() or not os.access(target, os.R_OK | os.X_OK):
+                raise OSError("directory is not readable")
+        except (OSError, RuntimeError, ValueError):
+            self.notify(
+                t("workspace.cd.invalid", self.language, path=path_value),
+                severity="error",
+            )
+            return
+        if target == self.project_root:
+            self.notify(t("workspace.cd.changed", self.language, path=target))
+            return
+
+        workspace = self.query_one("#workspace", Horizontal)
+        old_tree = self.query_one("#file-tree", ProjectTree)
+        main = self.query_one("#main", Vertical)
+        await old_tree.remove()
+        new_tree = ProjectTree(target)
+        new_tree.display = True
+        await workspace.mount(new_tree, before=main)
+
+        self.project_root = target
+        self.tree_visible = True
+        self.edit_history = EditHistory()
+        self.approved_session_edits.clear()
+        self.session = Session(
+            model=self.session.model,
+            mode=self.mode,
+            agent=self.session.agent,
+            project_root=str(target),
+            course_id=self.session.course_id if self.session.agent == "tutor" else None,
+            lesson_id=self.session.lesson_id if self.session.agent == "tutor" else None,
+        )
+        if self.session.agent == "tutor" and self.session.course_id and self.session.lesson_id:
+            self.learning.start_tutor_session(
+                self.session.id,
+                self.session.course_id,
+                self.session.lesson_id,
+            )
+        self.sessions.save(self.session)
+        self.history_store = PromptHistoryStore(project_history_path(target))
+        try:
+            self.prompt_history = self._load_history()
+            self.history_load_error = ""
+        except (OSError, ValueError) as error:
+            self.prompt_history = []
+            self.history_load_error = str(error)
+        self.history_index = len(self.prompt_history)
+        self.history_draft = None
+        self.query_one("#home").remove_class("hidden")
+        self.query_one("#session-view").add_class("hidden")
+        await self.query_one("#messages", VerticalScroll).remove_children()
+        self._refresh_ui()
+        self.query_one("#prompt", PromptInput).focus()
+        self.notify(
+            t("workspace.cd.changed", self.language, path=target)
+        )
 
     def _switch_theme(self, name: str) -> None:
         themes = sorted(self.themes)

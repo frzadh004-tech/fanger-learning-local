@@ -42,6 +42,8 @@ COMMANDS = (
     Command("review-ui", "palette.review-ui", "palette.category.project", "", "/review-ui", "review_ui"),
     Command("theme", "palette.theme", "palette.category.settings", "", "/theme", "switch_theme"),
     Command("language", "palette.language", "palette.category.settings", "", "/lang", "switch_language"),
+    Command("think", "palette.think", "palette.category.settings", "", "/think", "toggle_thinking"),
+    Command("cd", "palette.cd", "palette.category.project", "", "/cd", "change_directory"),
     Command("sidebar", "palette.sidebar", "palette.category.view", "ctrl+b", "", "toggle_sidebar"),
     Command("tree", "palette.tree", "palette.category.view", "ctrl+t", "", "toggle_tree"),
     Command("edit-file", "file.edit", "palette.category.project", "", "", "edit_file"),

@@ -57,7 +57,12 @@ async def stream_events(
 ) -> AsyncIterator[ProviderEvent]:
     """Stream normalized text and complete tool calls from chat completions."""
     url = f"{base_url.rstrip('/')}/chat/completions"
-    payload: dict[str, object] = {"model": model, "messages": messages, "stream": True}
+    payload: dict[str, object] = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
     if tools:
         payload["tools"] = tools
     for attempt in range(4):

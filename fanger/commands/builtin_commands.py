@@ -9,5 +9,5 @@ SLASH_HELP = (
     "/progress  /assess <0..1>  /stage [next|stage]  /quiz new <question> => <answer> | <alias>\n"
     "/quiz  /review\n"
     "/analyze  /review-ui\n"
-    "/mode [build|plan]  /undo  /share  /init  /help  /exit"
+    "/mode [build|plan]  /think  /cd [path]  /undo  /share  /init  /help  /exit"
 )

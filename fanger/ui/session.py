@@ -15,5 +15,6 @@ class SessionView(Vertical):
     def compose(self) -> ComposeResult:
         yield Static(id="session-heading")
         yield VerticalScroll(id="messages")
+        yield Static(id="thinking-indicator", classes="muted hidden")
         yield PromptInput(id="session-prompt")
         yield Static(id="session-slash-suggestions", classes="slash-suggestions hidden")
