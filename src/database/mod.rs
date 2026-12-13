@@ -58,6 +58,118 @@ mod tests {
         assert!(database.table_exists("catalog_fts").unwrap());
         assert!(database.table_exists("learning_sessions").unwrap());
         assert!(database.table_exists("assessment_evaluations").unwrap());
+        assert!(database.table_exists("course_learning_outcomes").unwrap());
+        assert!(
+            database
+                .table_exists("learning_outcome_prerequisites")
+                .unwrap()
+        );
+        assert!(database.table_exists("lesson_learning_outcomes").unwrap());
+    }
+
+    #[test]
+    fn version_five_migration_preserves_existing_content_and_persists_learning_outcomes() {
+        let temporary = TemporaryDatabase::new();
+        {
+            let connection = rusqlite::Connection::open(&temporary.path).unwrap();
+            connection
+                .execute_batch(migrations::INITIAL_SCHEMA)
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO academies (id, code, title) VALUES ('a', 'A', 'Academy')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO courses (id, academy_id, title) VALUES ('c', 'a', 'Course')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO modules (id, course_id, title) VALUES ('m', 'c', 'Module')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO chapters (id, module_id, title) VALUES ('ch', 'm', 'Chapter')",
+                    [],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO lessons (id, chapter_id, title, content)
+                     VALUES ('l', 'ch', 'Lesson', 'Preserve this lesson')",
+                    [],
+                )
+                .unwrap();
+            connection.pragma_update(None, "user_version", 1).unwrap();
+            connection
+                .execute_batch(migrations::ACADEMIC_CORE_SCHEMA)
+                .unwrap();
+            connection.pragma_update(None, "user_version", 2).unwrap();
+            connection
+                .execute_batch(migrations::LESSON_DRAFT_SCHEMA)
+                .unwrap();
+            connection.pragma_update(None, "user_version", 3).unwrap();
+            connection
+                .execute_batch(migrations::LEARNING_SESSION_SCHEMA)
+                .unwrap();
+            connection.pragma_update(None, "user_version", 4).unwrap();
+        }
+
+        let database = Database::open(&temporary.path).unwrap();
+        assert_eq!(database.schema_version().unwrap(), 5);
+        assert_eq!(
+            database.lessons().get("l").unwrap().unwrap().content,
+            "Preserve this lesson"
+        );
+        assert_eq!(
+            database.learning_outcomes().profile("c").unwrap(),
+            Some(repositories::CourseLearningProfile {
+                course_id: "c".into(),
+                domain: crate::learning::LearningDomain::General,
+                academic_level: crate::learning::AcademicLevel::Beginner,
+            })
+        );
+
+        let outcomes = database.learning_outcomes();
+        outcomes
+            .set_profile(
+                "c",
+                crate::learning::LearningDomain::Programming,
+                crate::learning::AcademicLevel::Intermediate,
+            )
+            .unwrap();
+        outcomes
+            .create(&repositories::LearningOutcome::new(
+                "o1",
+                "c",
+                "basics",
+                "Understand basics",
+                "Explain the foundations.",
+                0,
+            ))
+            .unwrap();
+        outcomes
+            .create(&repositories::LearningOutcome::new(
+                "o2",
+                "c",
+                "apply",
+                "Apply concepts",
+                "Use the foundations in practice.",
+                1,
+            ))
+            .unwrap();
+        outcomes.add_prerequisite("o2", "o1").unwrap();
+        assert!(outcomes.add_prerequisite("o1", "o2").is_err());
+        outcomes.assign_to_lesson("l", "o1", 0).unwrap();
+        assert_eq!(outcomes.list_for_course("c").unwrap().len(), 2);
+        assert_eq!(outcomes.prerequisites("o2").unwrap()[0].id, "o1");
+        assert_eq!(outcomes.list_for_lesson("l").unwrap()[0].id, "o1");
     }
 
     #[test]

@@ -88,6 +88,10 @@ impl Database {
         super::repositories::LearningSessionsRepository::new(&self.connection)
     }
 
+    pub fn learning_outcomes(&self) -> super::repositories::LearningOutcomesRepository<'_> {
+        super::repositories::LearningOutcomesRepository::new(&self.connection)
+    }
+
     pub fn progress(&self) -> super::repositories::LearningProgressRepository<'_> {
         super::repositories::LearningProgressRepository::new(&self.connection)
     }

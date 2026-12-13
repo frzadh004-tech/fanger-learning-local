@@ -4,6 +4,7 @@ mod app;
 pub mod database;
 mod help;
 mod interaction;
+pub mod learning;
 mod navigation;
 mod settings;
 mod theme;

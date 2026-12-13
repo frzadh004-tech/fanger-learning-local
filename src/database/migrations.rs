@@ -1,7 +1,7 @@
 use super::DatabaseError;
 use rusqlite::Connection;
 
-pub(super) const CURRENT_VERSION: u32 = 4;
+pub(super) const CURRENT_VERSION: u32 = 5;
 
 pub(super) const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE academies (
@@ -391,7 +391,7 @@ CREATE TRIGGER assessments_fts_delete AFTER DELETE ON assessments BEGIN
 END;
 "#;
 
-const LESSON_DRAFT_SCHEMA: &str = r#"
+pub(super) const LESSON_DRAFT_SCHEMA: &str = r#"
 CREATE TABLE lesson_section_drafts (
     id           TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
     lesson_id    TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
@@ -409,7 +409,7 @@ CREATE INDEX idx_lesson_section_drafts_lesson
     ON lesson_section_drafts(lesson_id, position, id);
 "#;
 
-const LEARNING_SESSION_SCHEMA: &str = r#"
+pub(super) const LEARNING_SESSION_SCHEMA: &str = r#"
 CREATE TABLE learning_sessions (
     id                    TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
     conversation_id       TEXT NOT NULL UNIQUE CHECK (length(trim(conversation_id)) > 0),
@@ -456,6 +456,70 @@ CREATE INDEX idx_assessment_evaluations_attempt
     ON assessment_evaluations(submission_id, evaluated_at);
 "#;
 
+const UNIVERSAL_LEARNING_SCHEMA: &str = r#"
+ALTER TABLE courses ADD COLUMN subject_domain TEXT NOT NULL DEFAULT 'general'
+    CHECK (subject_domain IN
+        ('general', 'programming', 'mathematics', 'language', 'science',
+         'engineering', 'game_development', 'cybersecurity', 'creative_arts',
+         'professional'));
+ALTER TABLE courses ADD COLUMN academic_level TEXT NOT NULL DEFAULT 'beginner'
+    CHECK (academic_level IN ('beginner', 'intermediate', 'advanced'));
+
+CREATE TABLE course_learning_outcomes (
+    id          TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    course_id   TEXT NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+    outcome_key TEXT NOT NULL CHECK (length(trim(outcome_key)) > 0),
+    title       TEXT NOT NULL CHECK (length(trim(title)) > 0),
+    description TEXT NOT NULL CHECK (length(trim(description)) > 0),
+    position    INTEGER NOT NULL CHECK (position >= 0),
+    UNIQUE (course_id, outcome_key),
+    UNIQUE (course_id, position),
+    UNIQUE (id, course_id)
+);
+
+CREATE TABLE learning_outcome_prerequisites (
+    outcome_id       TEXT NOT NULL REFERENCES course_learning_outcomes(id) ON DELETE CASCADE,
+    prerequisite_id  TEXT NOT NULL REFERENCES course_learning_outcomes(id) ON DELETE CASCADE,
+    PRIMARY KEY (outcome_id, prerequisite_id),
+    CHECK (outcome_id != prerequisite_id)
+);
+
+CREATE TABLE lesson_learning_outcomes (
+    lesson_id  TEXT NOT NULL REFERENCES lessons(id) ON DELETE CASCADE,
+    outcome_id TEXT NOT NULL REFERENCES course_learning_outcomes(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL CHECK (position >= 0),
+    PRIMARY KEY (lesson_id, outcome_id),
+    UNIQUE (lesson_id, position)
+);
+
+CREATE INDEX idx_course_learning_outcomes_course_position
+    ON course_learning_outcomes(course_id, position, id);
+CREATE INDEX idx_outcome_prerequisites_prerequisite
+    ON learning_outcome_prerequisites(prerequisite_id, outcome_id);
+CREATE INDEX idx_lesson_learning_outcomes_outcome
+    ON lesson_learning_outcomes(outcome_id, lesson_id);
+
+CREATE TRIGGER validate_outcome_prerequisite_course
+BEFORE INSERT ON learning_outcome_prerequisites
+WHEN (SELECT course_id FROM course_learning_outcomes WHERE id = NEW.outcome_id)
+     != (SELECT course_id FROM course_learning_outcomes WHERE id = NEW.prerequisite_id)
+BEGIN
+    SELECT RAISE(ABORT, 'Learning outcome prerequisites must belong to the same course');
+END;
+
+CREATE TRIGGER validate_lesson_outcome_course
+BEFORE INSERT ON lesson_learning_outcomes
+WHEN (SELECT course_id
+      FROM chapters ch
+      JOIN modules m ON m.id = ch.module_id
+      JOIN lessons l ON l.chapter_id = ch.id
+      WHERE l.id = NEW.lesson_id)
+     != (SELECT course_id FROM course_learning_outcomes WHERE id = NEW.outcome_id)
+BEGIN
+    SELECT RAISE(ABORT, 'Lesson and learning outcome must belong to the same course');
+END;
+"#;
+
 pub(super) fn migrate(
     connection: &mut Connection,
     current_version: u32,
@@ -486,6 +550,13 @@ pub(super) fn migrate(
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(LEARNING_SESSION_SCHEMA)?;
         transaction.pragma_update(None, "user_version", 4)?;
+        transaction.commit()?;
+    }
+    if current_version < 5 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(UNIVERSAL_LEARNING_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 5)?;
         transaction.commit()?;
     }
     Ok(())
