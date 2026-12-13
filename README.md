@@ -243,9 +243,16 @@ selection, teaching-stage progression, self-reported assessments, progress,
 and a basic spaced-review queue. Tutor can run manually authored micro-quizzes
 with a separately stored answer key and exact normalized matching. It does not
 yet provide generated course outlines, validated lesson content, automatically
-generated quizzes, semantic grading, remediation, exams, export, or complete
-demo workflows. Treat self-reported scores as learner input, not verified
-grading.
+generated quizzes, semantic grading, remediation, exams, or a complete offline
+course workflow. Treat self-reported scores as learner input, not verified
+grading. Create an offline outline with
+`/course outline Python :: Values | Functions` and add lesson
+objectives/content with `/lesson material Explain values :: <markdown>`.
+Outlines and lesson material are validated before saving. Use `/study
+<minutes>` to record study time, `/budget <minutes>` to set the daily goal,
+`/plan` to see reviews and estimated remaining lesson time, and `/export
+[path]` to export progress as JSON. Exports omit private quiz answer keys and
+refuse to overwrite existing files.
 In Tutor, define a question with `/quiz new <question> => <answer> | <accepted
 answer>` and run it with `/quiz`; the answer is not added to chat context.
 
@@ -264,8 +271,9 @@ or completes a slash command, `Ctrl+J` inserts a newline, and `Esc` cancels
 generation or closes a dialog. Slash commands include `/new`,
 `/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`, `/course`,
 `/lessons`, `/lesson`, `/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
-`/analyze`, `/review-ui`, `/theme`, `/lang`, `/mode`, `/think`, `/cd [path]`,
-`/undo`, `/share`, `/init`, `/help`, and `/exit`. `/think` toggles the animated
+`/plan`, `/study`, `/budget`, `/export`, `/analyze`, `/review-ui`, `/theme`,
+`/lang`, `/mode`, `/think`, `/cd [path]`, `/undo`, `/share`, `/init`, `/help`,
+and `/exit`. `/think` toggles the animated
 response indicator (it does not expose private model reasoning); `/cd` accepts
 an absolute or current-project-relative folder path and switches to a fresh
 conversation rooted there. Reported input/output token usage appears in the

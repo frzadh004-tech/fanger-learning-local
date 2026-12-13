@@ -26,10 +26,13 @@ been run after the latest code changes.
 | 4 — Project UX | Bounded project index and concrete UI review context | PARTIAL | Bounded scanner and UI-source excerpts exist; no incremental cache, LOC/framework/symbol inventory, git context, or manifest/test-command extraction. |
 | 4 — Project UX | Slash commands work in both home and conversation prompt without focus theft | PASS | Focus/history initialization now runs once at mount rather than on every text change; home slash selection and reverse history are covered by Textual Pilot tests. |
 | 4 — Project UX | Live slash suggestions, palette actions, and temporary theme previews | PARTIAL | Keyboard-navigable inline suggestions and temporary theme previews are tested; language preview remains incomplete. |
-| 5 — Tutor | Persistent courses, lessons, progress, stages, and review queue | PARTIAL | Versioned schema, course/lesson records, self-assessments, stage transitions, and basic interval scheduling exist. |
-| 5 — Tutor | Course outline, validated lesson material, retrieval quizzes, private answer keys, grading, and remediation | PARTIAL | User-authored micro-quizzes store answer keys separately and grade exact normalized matches. Generated outlines/content, automatic quiz generation, semantic grading, and remediation are not implemented. |
-| 5 — Tutor | Exams, streaks, study-time budgets, estimates, export, and complete offline demo flows | UNVERIFIED | Not implemented yet. |
-| Final | Python suite and Rust fmt/test/strict Clippy pass on final tree | PASS | Python: 52 passed. Rust: `cargo fmt --check` passed, `cargo test` passed 82 tests, and strict `cargo clippy --all-targets --all-features -- -D warnings` passed. |
+| 5 — Tutor | Persistent courses, lessons, progress, stages, and review queue | PARTIAL | Versioned schema v3, course/lesson records, self-assessments, stage transitions, interval scheduling, daily study logs, and per-lesson time estimates exist. |
+| 5 — Tutor | Course outline, validated lesson material, retrieval quizzes, private answer keys, grading, and remediation | PARTIAL | `/course outline` creates an ordered outline transactionally; `/lesson material` validates and stores objectives, bounded Markdown content, and estimated time. User-authored micro-quizzes keep answer keys private and grade exact normalized matches. Provider-generated content, automatic quiz generation, semantic grading, and remediation remain incomplete. |
+| 5 — Tutor | Exams, streaks, study-time budgets, estimates, export, and complete offline demo flows | PARTIAL | `/study`, `/budget`, `/plan`, and `/export` provide persisted manual study logs, streaks, budget estimates, remaining lesson-time estimates, and answer-key-free JSON export. Exams and a complete offline learning flow remain unimplemented. Storage, migration, command integration, and export privacy have focused tests. |
+| Final | Python suite and Rust fmt/test/strict Clippy pass on final tree | PASS | Python: 65 passed. Rust: `cargo fmt --check` passed, `cargo test` passed 82 tests, and strict `cargo clippy --all-targets --all-features -- -D warnings` passed. No Rust files changed. |
 
 Focused Python checks additionally cover Tutor quiz grading without adding the
-answer to conversation history, and migration from tutor database version 1.
+answer to conversation history, migration from tutor database versions 1 and
+2, study streak/budget calculations, course time estimates, answer-key-free
+progress export, validated course outlines, lesson materials, and Tutor slash
+command integration.

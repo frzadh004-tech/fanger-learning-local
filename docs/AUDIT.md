@@ -34,7 +34,7 @@ product and must not be replaced or migrated as part of the Python assistant.
 | Commands | Slash parsing, a command registry/palette, keyboard-navigable inline suggestions, theme selection/preview, provider configuration/selection, agent selection, project analysis, and tutor commands exist. A focus-stealing/history-notification bug in the text-change handler was moved to one-time mount initialization. Language selection in a preview palette remains incomplete. |
 | Prompt history | Separate atomic storage validates JSON, is bounded to 500 prompts, deduplicates entries, and records submitted prompts including slash and shell input. Ctrl+R reverse search and unsent-draft preservation are implemented; navigation has focused tests pending. |
 | Sessions and streaming | Atomic session JSON stores agent/course/lesson/project metadata. Stream updates are batched and persisted periodically; completion, failure, and cancellation flush state. Agent switching restores the latest matching session. `Ctrl+O` and `/sessions` show all saved sessions newest-first with agent filters and fuzzy title search. |
-| Tutor and learning data | A separate versioned Python SQLite store supports courses, lessons, progress, self-assessments, teaching stages, a basic spaced-review schedule, manually authored micro-quizzes with separate answer keys and exact grading, and course/lesson history browsing. The tutor remains primarily a model-guided conversation flow; generated validated curricula, answer-isolated structured items, adaptive remediation, exams, progress exports, and learning-time planning remain incomplete. Rust schema remains unchanged. |
+| Tutor and learning data | A separate versioned Python SQLite store supports manually outlined courses, validated lesson objectives/material, progress, self-assessments, teaching stages, spaced review, manually authored micro-quizzes with separate answer keys and exact grading, manual study logs, daily budgets, streaks, lesson-time estimates, and answer-key-free progress exports. The tutor remains primarily a model-guided conversation flow; provider-generated curricula, structured assessment items, adaptive remediation, exams, and complete offline demo flows remain incomplete. Rust schema remains unchanged. |
 | Errors and configuration | TOML contains API-key environment-variable names only; key values are read from the environment and never persisted by the app. Config schema v2 makes a timestamped backup before migration. Redaction covers active environment credentials and common key patterns. Settings can persist the default active agent and configure providers. |
 | Documentation | README now explains Python setup, provider profiles, agent controls, safety boundaries, current tutor scope, and known gaps. `docs/ACCEPTANCE.md` tracks implementation status and test evidence. |
 
@@ -82,7 +82,7 @@ assessment, stage changes, basic review/progress, and authored quizzes.
 
 ## Current verification status
 
-- Python suite: `52 passed` with the workspace virtual environment.
+- Python suite: `65 passed` with the workspace virtual environment.
 - Phase 0 regressions cover same-agent settings persistence, all-agent/fuzzy
   session selection, bounded binary/oversized file reads, literal Rich markup,
   provider environment-key setup, and subsequent chat turns after tool failures.

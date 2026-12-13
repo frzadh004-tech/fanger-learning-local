@@ -1102,6 +1102,10 @@ class FangerApp(App[None]):
             "stage": lambda: self._advance_stage(argument or "next"),
             "quiz": lambda: self._quiz_command(argument),
             "review": self._review_queue,
+            "plan": self._study_plan,
+            "study": lambda: self._study_command(argument),
+            "budget": lambda: self._budget_command(argument),
+            "export": lambda: self._export_learning(argument),
             "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
             "review-ui": lambda: asyncio.create_task(self._run_project_action("review-ui")),
             "theme": lambda: self._switch_theme(argument) if argument else self._open_theme_palette(),
@@ -1148,6 +1152,10 @@ class FangerApp(App[None]):
             "assess": self._prompt_assessment,
             "stage": lambda: self._advance_stage("next"),
             "review": self._review_queue,
+            "plan": self._study_plan,
+            "study": lambda: self._study_command(""),
+            "budget": lambda: self._budget_command(""),
+            "export-learning": lambda: self._export_learning(""),
             "analyze": lambda: asyncio.create_task(self._run_project_action("analyze")),
             "review-ui": lambda: asyncio.create_task(self._run_project_action("review-ui")),
             "rename": self._rename_session,
@@ -1564,12 +1572,40 @@ class FangerApp(App[None]):
         self._refresh_ui()
 
     def _course_command(self, argument: str) -> None:
-        command, _, title = argument.partition(" ")
+        command, _, payload = argument.partition(" ")
         if command.strip().lower() == "new":
-            if title.strip():
-                self._create_course(title.strip())
+            if payload.strip():
+                self._create_course(payload.strip())
             else:
                 self.push_screen(InputModal(t("tutor.course.title", self.language)), self._course_created)
+            return
+        if command.strip().lower() == "outline":
+            title, divider, lesson_titles = payload.partition("::")
+            if not divider:
+                self.notify(
+                    "/course outline <title> :: <lesson 1> | <lesson 2>",
+                    severity="warning",
+                )
+                return
+            try:
+                course, lessons = self.learning.create_course_outline(
+                    title.strip(),
+                    [item.strip() for item in lesson_titles.split("|")],
+                    language=self.language,
+                )
+            except (ValueError, sqlite3.Error) as error:
+                self.notify(f"Unable to create course outline: {error}", severity="error")
+                return
+            self._course_selected(course.id)
+            self._select_lesson(lessons[0].id)
+            self.notify(
+                t(
+                    "tutor.course.outline_created",
+                    self.language,
+                    title=course.title,
+                    lessons=len(lessons),
+                )
+            )
             return
         self._choose_course()
 
@@ -1654,12 +1690,25 @@ class FangerApp(App[None]):
         self.notify(t("tutor.lesson.select_hint", self.language))
 
     def _lesson_command(self, argument: str) -> None:
-        command, _, title = argument.partition(" ")
+        command, _, payload = argument.partition(" ")
         if command.strip().lower() == "new":
-            if title.strip():
-                self._create_lesson(title.strip())
+            if payload.strip():
+                self._create_lesson(payload.strip())
             else:
                 self.push_screen(InputModal(t("tutor.lesson.title", self.language)), self._lesson_created)
+            return
+        if command.strip().lower() == "material":
+            objectives_text, divider, content = payload.partition("::")
+            if not divider:
+                self.notify(
+                    "/lesson material <objective 1> | <objective 2> :: <lesson content>",
+                    severity="warning",
+                )
+                return
+            self._save_lesson_material(
+                [item.strip() for item in objectives_text.split("|")],
+                content.strip(),
+            )
             return
         self._choose_lesson()
 
@@ -1676,6 +1725,36 @@ class FangerApp(App[None]):
     def _lesson_created(self, title: str | None) -> None:
         if title:
             self._create_lesson(title)
+
+    def _save_lesson_material(
+        self,
+        objectives: list[str],
+        content: str,
+    ) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Lesson material can be edited only in the Tutor agent", severity="warning")
+            return
+        if not self.session.lesson_id:
+            self.notify(t("tutor.lesson.required", self.language), severity="warning")
+            return
+        try:
+            lesson = self.learning.save_lesson_material(
+                self.session.lesson_id,
+                objectives=objectives,
+                content=content,
+            )
+        except (ValueError, KeyError, sqlite3.Error) as error:
+            self.notify(f"Unable to save lesson material: {error}", severity="error")
+            return
+        self.notify(
+            t(
+                "tutor.lesson.material_saved",
+                self.language,
+                title=lesson.title,
+                objectives=len(lesson.objectives),
+                minutes=lesson.estimated_minutes,
+            )
+        )
 
     def _choose_lesson(self) -> None:
         courses = self.learning.courses()
@@ -1904,6 +1983,126 @@ class FangerApp(App[None]):
                 t("palette.placeholder", self.language),
             ),
             self._select_lesson,
+        )
+
+    def _study_command(self, argument: str) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Study time can be recorded only in the Tutor agent", severity="warning")
+            return
+        if argument.strip():
+            self._record_study(argument.strip())
+            return
+        self.push_screen(
+            InputModal(t("tutor.study.prompt", self.language)),
+            lambda value: self._record_study(value) if value is not None else None,
+        )
+
+    def _record_study(self, value: str | None) -> None:
+        if value is None:
+            return
+        try:
+            summary = self.learning.record_study_minutes(int(value))
+        except (ValueError, sqlite3.Error) as error:
+            self.notify(f"Unable to record study time: {error}", severity="error")
+            return
+        self.notify(
+            t(
+                "tutor.study.recorded",
+                self.language,
+                minutes=summary.minutes_today,
+                budget=summary.daily_budget_minutes,
+                streak=summary.streak_days,
+            )
+        )
+
+    def _budget_command(self, argument: str) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Study budgets are available only in the Tutor agent", severity="warning")
+            return
+        if argument.strip():
+            self._save_study_budget(argument.strip())
+            return
+        self.push_screen(
+            InputModal(
+                t("tutor.budget.prompt", self.language),
+                str(self.learning.daily_budget()),
+            ),
+            lambda value: self._save_study_budget(value) if value is not None else None,
+        )
+
+    def _save_study_budget(self, value: str) -> None:
+        try:
+            minutes = self.learning.set_daily_budget(int(value))
+        except (ValueError, sqlite3.Error) as error:
+            self.notify(f"Unable to save daily study budget: {error}", severity="error")
+            return
+        self.notify(t("tutor.budget.saved", self.language, minutes=minutes))
+
+    def _study_plan(self) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Study plans are available only in the Tutor agent", severity="warning")
+            return
+        summary = self.learning.study_summary()
+        lines = [
+            t(
+                "tutor.plan.today",
+                self.language,
+                studied=summary.minutes_today,
+                budget=summary.daily_budget_minutes,
+                streak=summary.streak_days,
+            )
+        ]
+        if self.session.course_id:
+            course = self.learning.get_course(self.session.course_id)
+            estimate = self.learning.course_estimate(course.id)
+            lines.append(
+                t(
+                    "tutor.plan.estimate",
+                    self.language,
+                    course=course.title,
+                    completed=estimate.completed_lessons,
+                    total=estimate.total_lessons,
+                    minutes=estimate.remaining_minutes,
+                )
+            )
+            upcoming = [
+                lesson.title
+                for lesson in self.learning.lessons(course.id)
+                if self.learning.progress(lesson.id).status != "completed"
+            ][:3]
+            if upcoming:
+                lines.append(
+                    t("tutor.plan.next_lessons", self.language, lessons=", ".join(upcoming))
+                )
+        due = self.learning.review_queue()
+        if due:
+            lines.append(
+                t(
+                    "tutor.plan.due",
+                    self.language,
+                    lessons=", ".join(lesson.title for lesson, _ in due[:3]),
+                    count=len(due),
+                )
+            )
+        else:
+            lines.append(t("tutor.plan.no_due", self.language))
+        self.notify("\n".join(lines), timeout=15, markup=False)
+
+    def _export_learning(self, argument: str) -> None:
+        destination = (
+            Path(argument.strip()).expanduser()
+            if argument.strip()
+            else self.learning.default_export_path()
+        )
+        try:
+            path = self.learning.write_export(destination)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.notify(f"Unable to export learning progress: {error}", severity="error")
+            return
+        self.notify(
+            t("tutor.export.done", self.language, path=str(path)),
+            timeout=10,
+            markup=False,
         )
 
     def _tutor_context(self) -> str:

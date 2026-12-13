@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from datetime import date, timedelta
 from pathlib import Path
 
 import httpx
@@ -787,8 +788,94 @@ def test_learning_store_persists_courses_progress_and_teaching_stages(tmp_path: 
     assert restored.get_lesson(lesson.id).objectives == ("Name values", "Assign a value")
     assert restored.tutor_session("conversation-1").teaching_stage == "example"
     assert restored.progress(lesson.id).mastery_score == pytest.approx(0.75)
-    assert restored.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert restored.connection.execute("PRAGMA user_version").fetchone()[0] == 3
     restored.close()
+
+
+def test_course_outline_and_lesson_material_are_validated_and_persisted(
+    tmp_path: Path,
+) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+    course, lessons = store.create_course_outline(
+        "Python basics",
+        ["Values", "Control flow", "Functions"],
+        language="en",
+    )
+    assert [lesson.position for lesson in lessons] == [0, 1, 2]
+    assert [lesson.title for lesson in store.lessons(course.id)] == [
+        "Values",
+        "Control flow",
+        "Functions",
+    ]
+
+    with pytest.raises(ValueError, match="duplicate lesson titles"):
+        store.create_course_outline("Invalid outline", ["Basics", " basics "])
+    assert [item.title for item in store.courses()] == ["Python basics"]
+
+    material = store.save_lesson_material(
+        lessons[0].id,
+        objectives=["Explain a value", "Assign a name"],
+        content="# Values\n\nA value is information used by a program.",
+        estimated_minutes=25,
+    )
+    assert material.objectives == ("Explain a value", "Assign a name")
+    assert material.content.startswith("# Values")
+    assert material.estimated_minutes == 25
+    with pytest.raises(ValueError, match="between 1 and 10 objectives"):
+        store.save_lesson_material(
+            lessons[0].id,
+            objectives=[],
+            content="Replacement content",
+        )
+    with pytest.raises(ValueError, match="50 KB limit"):
+        store.save_lesson_material(
+            lessons[0].id,
+            objectives=["Valid objective"],
+            content="é" * 25_001,
+        )
+    persisted = store.get_lesson(lessons[0].id)
+    assert persisted.content == material.content
+    assert persisted.objectives == material.objectives
+    store.close()
+
+
+def test_tutor_session_restarts_reset_state_and_completed_stage_reactivates(
+    tmp_path: Path,
+) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+    course = store.create_course("State transitions")
+    first = store.create_lesson(course.id, "First")
+    second = store.create_lesson(course.id, "Second")
+    store.start_tutor_session("reused-session", course.id, first.id)
+    store.advance_tutor_stage("reused-session", "example")
+    with store.connection:
+        store.connection.execute(
+            """UPDATE tutor_sessions
+               SET current_concept = 'old concept', current_exercise = 'old exercise',
+                   awaiting_evaluation = 1
+               WHERE conversation_id = 'reused-session'"""
+        )
+
+    restarted = store.start_tutor_session("reused-session", course.id, second.id)
+    assert restarted.lesson_id == second.id
+    assert restarted.teaching_stage == "explanation"
+    assert restarted.current_concept == ""
+    assert restarted.current_exercise == ""
+    assert not restarted.awaiting_evaluation
+
+    for stage in (
+        "example",
+        "understanding_check",
+        "exercise",
+        "evaluation",
+        "reinforcement",
+        "completed",
+    ):
+        state = store.advance_tutor_stage("reused-session", stage)
+    assert state.status == "completed"
+    state = store.advance_tutor_stage("reused-session", "explanation")
+    assert state.status == "active"
+    store.close()
 
 
 def test_tutor_quiz_hides_separate_answer_key_and_records_attempts(tmp_path: Path) -> None:
@@ -823,6 +910,9 @@ def test_learning_store_migrates_existing_version_one_database(tmp_path: Path) -
     store = LearningStore(path)
     course = store.create_course("Existing course")
     with store.connection:
+        store.connection.execute("DROP TABLE study_days")
+        store.connection.execute("DROP TABLE tutor_settings")
+        store.connection.execute("ALTER TABLE lessons DROP COLUMN estimated_minutes")
         store.connection.execute("DROP TABLE quiz_attempts")
         store.connection.execute("DROP TABLE lesson_quizzes")
         store.connection.execute("PRAGMA user_version = 1")
@@ -830,11 +920,102 @@ def test_learning_store_migrates_existing_version_one_database(tmp_path: Path) -
 
     migrated = LearningStore(path)
     assert migrated.get_course(course.id).title == "Existing course"
-    assert migrated.connection.execute("PRAGMA user_version").fetchone()[0] == 2
+    assert migrated.connection.execute("PRAGMA user_version").fetchone()[0] == 3
     assert migrated.connection.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lesson_quizzes'"
     ).fetchone()
     migrated.close()
+
+
+def test_tutor_study_budget_streak_and_course_estimate(tmp_path: Path) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+    course = store.create_course("Learning foundations")
+    first = store.create_lesson(course.id, "First", estimated_minutes=15)
+    store.create_lesson(course.id, "Second", estimated_minutes=35)
+    store.record_assessment(first.id, 0.9)
+    assert store.course_estimate(course.id).total_lessons == 2
+    assert store.course_estimate(course.id).completed_lessons == 1
+    assert store.course_estimate(course.id).remaining_minutes == 35
+
+    today = date(2026, 12, 13)
+    store.set_daily_budget(50)
+    store.record_study_minutes(20, study_date=today - timedelta(days=2))
+    store.record_study_minutes(25, study_date=today - timedelta(days=1))
+    summary = store.record_study_minutes(15, study_date=today)
+    assert summary.today == today.isoformat()
+    assert summary.minutes_today == 15
+    assert summary.daily_budget_minutes == 50
+    assert summary.streak_days == 3
+    assert summary.total_minutes == 60
+    assert store.study_summary(today=today + timedelta(days=1)).streak_days == 3
+    with pytest.raises(ValueError, match="between 1 and 1440"):
+        store.set_daily_budget(0)
+    with pytest.raises(ValueError, match="1440 minutes per day"):
+        store.record_study_minutes(1426, study_date=today)
+    store.close()
+
+
+def test_tutor_progress_export_excludes_private_quiz_answers_and_never_overwrites(
+    tmp_path: Path,
+) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+    course = store.create_course("Private answer export")
+    lesson = store.create_lesson(course.id, "Answer isolation", content="Public lesson material")
+    store.start_tutor_session("export-session", course.id, lesson.id)
+    store.save_quiz(
+        lesson.id,
+        "Which answer is accepted?",
+        ["secret answer"],
+        hint="Review the lesson.",
+    )
+    store.record_study_minutes(12, study_date=date(2026, 12, 13))
+
+    export_path = tmp_path / "exports" / "progress.json"
+    written = store.write_export(export_path)
+    payload = written.read_text(encoding="utf-8")
+    data = json.loads(payload)
+    assert "secret answer" not in payload
+    assert data["daily_budget_minutes"] == 30
+    assert data["study_days"] == [{"study_date": "2026-12-13", "minutes": 12}]
+    assert data["courses"][0]["lessons"][0]["quiz"] == {
+        "question": "Which answer is accepted?",
+        "hint": "Review the lesson.",
+    }
+    with pytest.raises(FileExistsError):
+        store.write_export(export_path)
+    assert export_path.read_text(encoding="utf-8") == payload
+    store.close()
+
+
+def test_tutor_study_commands_record_budget_plan_and_export(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    course = learning.create_course("Command integration")
+    lesson = learning.create_lesson(course.id, "Daily practice", estimated_minutes=25)
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+    export_path = tmp_path / "exports" / "from-command.json"
+
+    async def run() -> None:
+        async with app.run_test():
+            app.session.agent = "tutor"
+            app.session.course_id = course.id
+            app.session.lesson_id = lesson.id
+            app._run_slash("budget", "45")
+            app._run_slash("study", "20")
+            app._run_slash("plan", "")
+            app._run_slash("export", str(export_path))
+            assert learning.daily_budget() == 45
+            assert learning.study_summary().minutes_today == 20
+            assert json.loads(export_path.read_text(encoding="utf-8"))["courses"]
+
+    asyncio.run(run())
+    learning.close()
 
 
 def test_tutor_quiz_ui_grades_without_adding_answer_to_chat_history(tmp_path: Path) -> None:
@@ -1558,6 +1739,37 @@ def test_tutor_commands_persist_course_lesson_and_adaptive_progress(tmp_path: Pa
             assert learning.progress(lesson_id).mastery_score == pytest.approx(0.8)
             assert learning.progress(lesson_id).status == "completed"
             assert learning.get_course(course_id).title == "Python basics"
+
+    asyncio.run(run())
+    learning.close()
+
+
+def test_tutor_outline_and_material_slash_commands(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._run_slash("course", "outline Python basics :: Values | Functions")
+            assert app.session.agent == "tutor"
+            assert app.session.course_id
+            assert app.session.lesson_id
+            assert app.session.lesson_id == learning.lessons(app.session.course_id)[0].id
+            app._run_slash(
+                "lesson",
+                "material Explain values | Assign names :: # Values\nA named value is useful.",
+            )
+            lesson = learning.get_lesson(app.session.lesson_id)
+            assert lesson.objectives == ("Explain values", "Assign names")
+            assert lesson.content == "# Values\nA named value is useful."
 
     asyncio.run(run())
     learning.close()

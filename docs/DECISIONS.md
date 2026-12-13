@@ -74,8 +74,17 @@
   theme.
 - Tutor storage must preserve learner progress and make mastery/review
   scheduling deterministic and testable. It uses a separate versioned Python
-  SQLite database rather than the Rust Academy database; draft/accepted course
-  content and private assessment answer keys remain to be implemented.
+  SQLite database rather than the Rust Academy database. Draft/accepted course
+  content and richer structured assessments remain to be implemented.
+- Tutor study time is self-reported through `/study`; daily entries aggregate
+  by UTC calendar date and streaks tolerate the current day not being logged
+  yet. Daily budgets and lesson time estimates are bounded to 1–1440 minutes.
+  Progress exports omit private quiz answer keys and use exclusive file
+  creation so an existing export cannot be overwritten accidentally.
+- Manual course outlines are created atomically with 1–50 ordered, unique
+  lesson titles. Lesson material requires 1–10 distinct objectives and
+  non-empty content bounded to 50 KB; outlines and material remain available
+  offline while provider-generated curricula are still out of scope.
 - Keep English and Persian translation keys in parity and verify compact
   terminal layouts through Textual pilots.
 

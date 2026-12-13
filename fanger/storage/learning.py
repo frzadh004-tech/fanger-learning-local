@@ -8,13 +8,13 @@ import sqlite3
 import stat
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from fanger.paths import data_dir
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 TEACHING_STAGES = (
     "explanation",
     "example",
@@ -54,6 +54,7 @@ class Lesson:
     objectives: tuple[str, ...]
     content: str
     position: int
+    estimated_minutes: int = 20
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,23 @@ class TutorSession:
     current_exercise: str
     awaiting_evaluation: bool
     status: str
+
+
+@dataclass(frozen=True)
+class StudySummary:
+    today: str
+    minutes_today: int
+    daily_budget_minutes: int
+    streak_days: int
+    total_minutes: int
+
+
+@dataclass(frozen=True)
+class CourseEstimate:
+    course_id: str
+    total_lessons: int
+    completed_lessons: int
+    remaining_minutes: int
 
 
 class LearningStore:
@@ -219,6 +237,32 @@ class LearningStore:
                 if self.connection.in_transaction:
                     self.connection.rollback()
                 raise
+            version = 2
+        if version == 2:
+            try:
+                self.connection.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE lessons ADD COLUMN estimated_minutes INTEGER NOT NULL
+                        DEFAULT 20 CHECK (estimated_minutes BETWEEN 1 AND 1440);
+                    CREATE TABLE study_days (
+                        study_date TEXT PRIMARY KEY NOT NULL,
+                        minutes INTEGER NOT NULL CHECK (minutes BETWEEN 1 AND 1440)
+                    );
+                    CREATE TABLE tutor_settings (
+                        id INTEGER PRIMARY KEY CHECK (id = 1),
+                        daily_budget_minutes INTEGER NOT NULL
+                            CHECK (daily_budget_minutes BETWEEN 1 AND 1440)
+                    );
+                    INSERT INTO tutor_settings (id, daily_budget_minutes) VALUES (1, 30);
+                    PRAGMA user_version = 3;
+                    COMMIT;
+                    """
+                )
+            except sqlite3.Error:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
 
     def create_course(
         self,
@@ -254,6 +298,68 @@ class LearningStore:
             )
         return course
 
+    def create_course_outline(
+        self,
+        title: str,
+        lesson_titles: tuple[str, ...] | list[str],
+        *,
+        description: str = "",
+        language: str = "en",
+        difficulty: str = "beginner",
+    ) -> tuple[Course, tuple[Lesson, ...]]:
+        title = _required(title, "Course title")
+        if len(title) > 200:
+            raise ValueError("Course title exceeds the 200 character limit")
+        if not isinstance(lesson_titles, (tuple, list)) or not 1 <= len(lesson_titles) <= 50:
+            raise ValueError("Course outline must contain between 1 and 50 lessons")
+        normalized_titles = tuple(
+            _required(lesson_title, "Lesson title") for lesson_title in lesson_titles
+        )
+        if any(len(lesson_title) > 200 for lesson_title in normalized_titles):
+            raise ValueError("Lesson title exceeds the 200 character limit")
+        if len({_normalize_answer(item) for item in normalized_titles}) != len(normalized_titles):
+            raise ValueError("Course outline cannot contain duplicate lesson titles")
+        language = _required(language, "Course language")
+        if difficulty not in DIFFICULTIES:
+            raise ValueError(f"Unknown course difficulty: {difficulty}")
+        course = Course(uuid4().hex, title, description, language, difficulty, _now())
+        lessons = tuple(
+            Lesson(uuid4().hex, course.id, lesson_title, (), "", position, 20)
+            for position, lesson_title in enumerate(normalized_titles)
+        )
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO courses VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    course.id,
+                    course.title,
+                    course.description,
+                    course.language,
+                    course.difficulty,
+                    course.created_at,
+                ),
+            )
+            self.connection.executemany(
+                """INSERT INTO lessons
+                   (id, course_id, title, objectives_json, content, position,
+                    created_at, estimated_minutes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        lesson.id,
+                        lesson.course_id,
+                        lesson.title,
+                        "[]",
+                        "",
+                        lesson.position,
+                        course.created_at,
+                        lesson.estimated_minutes,
+                    )
+                    for lesson in lessons
+                ],
+            )
+        return course, lessons
+
     def create_lesson(
         self,
         course_id: str,
@@ -261,10 +367,12 @@ class LearningStore:
         *,
         objectives: tuple[str, ...] | list[str] = (),
         content: str = "",
+        estimated_minutes: int = 20,
     ) -> Lesson:
         title = _required(title, "Lesson title")
         if any(not isinstance(item, str) or not item.strip() for item in objectives):
             raise ValueError("Lesson objectives must be non-empty strings")
+        _validate_minutes(estimated_minutes, "Estimated lesson time")
         position = self.connection.execute(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM lessons WHERE course_id = ?",
             (course_id,),
@@ -276,10 +384,14 @@ class LearningStore:
             tuple(objectives),
             content,
             position,
+            estimated_minutes,
         )
         with self.connection:
             self.connection.execute(
-                "INSERT INTO lessons VALUES (?, ?, ?, ?, ?, ?, ?)",
+                """INSERT INTO lessons
+                   (id, course_id, title, objectives_json, content, position,
+                    created_at, estimated_minutes)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     lesson.id,
                     lesson.course_id,
@@ -288,9 +400,49 @@ class LearningStore:
                     lesson.content,
                     lesson.position,
                     _now(),
+                    lesson.estimated_minutes,
                 ),
             )
         return lesson
+
+    def save_lesson_material(
+        self,
+        lesson_id: str,
+        *,
+        objectives: tuple[str, ...] | list[str],
+        content: str,
+        estimated_minutes: int | None = None,
+    ) -> Lesson:
+        lesson = self.get_lesson(lesson_id)
+        if not isinstance(objectives, (tuple, list)) or not 1 <= len(objectives) <= 10:
+            raise ValueError("Lesson material must contain between 1 and 10 objectives")
+        clean_objectives = tuple(_required(item, "Lesson objective") for item in objectives)
+        if any(len(item) > 300 for item in clean_objectives):
+            raise ValueError("Lesson objectives cannot exceed 300 characters")
+        if len({_normalize_answer(item) for item in clean_objectives}) != len(clean_objectives):
+            raise ValueError("Lesson objectives cannot contain duplicates")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Lesson content must not be empty")
+        try:
+            content_size = len(content.encode("utf-8"))
+        except UnicodeEncodeError as error:
+            raise ValueError("Lesson content must be valid UTF-8") from error
+        if content_size > 50_000 or "\x00" in content:
+            raise ValueError("Lesson content is invalid or exceeds the 50 KB limit")
+        minutes = lesson.estimated_minutes if estimated_minutes is None else estimated_minutes
+        _validate_minutes(minutes, "Estimated lesson time")
+        with self.connection:
+            self.connection.execute(
+                """UPDATE lessons SET objectives_json = ?, content = ?,
+                          estimated_minutes = ? WHERE id = ?""",
+                (
+                    json.dumps(clean_objectives, ensure_ascii=False),
+                    content.strip(),
+                    minutes,
+                    lesson_id,
+                ),
+            )
+        return self.get_lesson(lesson_id)
 
     def courses(self) -> list[Course]:
         rows = self.connection.execute(
@@ -311,7 +463,7 @@ class LearningStore:
 
     def lessons(self, course_id: str) -> list[Lesson]:
         rows = self.connection.execute(
-            "SELECT id, course_id, title, objectives_json, content, position "
+            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes "
             "FROM lessons WHERE course_id = ? ORDER BY position, id",
             (course_id,),
         ).fetchall()
@@ -323,13 +475,14 @@ class LearningStore:
                 tuple(json.loads(row["objectives_json"])),
                 row["content"],
                 row["position"],
+                row["estimated_minutes"],
             )
             for row in rows
         ]
 
     def get_lesson(self, lesson_id: str) -> Lesson:
         row = self.connection.execute(
-            "SELECT id, course_id, title, objectives_json, content, position "
+            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes "
             "FROM lessons WHERE id = ?",
             (lesson_id,),
         ).fetchone()
@@ -342,6 +495,7 @@ class LearningStore:
             tuple(json.loads(row["objectives_json"])),
             row["content"],
             row["position"],
+            row["estimated_minutes"],
         )
 
     def save_quiz(
@@ -507,6 +661,21 @@ class LearningStore:
                    VALUES (?, ?, ?, ?)
                    ON CONFLICT(conversation_id) DO UPDATE SET
                     course_id = excluded.course_id, lesson_id = excluded.lesson_id,
+                    current_concept = CASE
+                        WHEN tutor_sessions.lesson_id != excluded.lesson_id THEN ''
+                        ELSE tutor_sessions.current_concept END,
+                    teaching_stage = CASE
+                        WHEN tutor_sessions.lesson_id != excluded.lesson_id THEN 'explanation'
+                        ELSE tutor_sessions.teaching_stage END,
+                    current_exercise = CASE
+                        WHEN tutor_sessions.lesson_id != excluded.lesson_id THEN ''
+                        ELSE tutor_sessions.current_exercise END,
+                    awaiting_evaluation = CASE
+                        WHEN tutor_sessions.lesson_id != excluded.lesson_id THEN 0
+                        ELSE tutor_sessions.awaiting_evaluation END,
+                    status = CASE
+                        WHEN tutor_sessions.lesson_id != excluded.lesson_id THEN 'active'
+                        ELSE tutor_sessions.status END,
                     updated_at = excluded.updated_at""",
                 (conversation_id, course_id, lesson_id, _now()),
             )
@@ -545,7 +714,7 @@ class LearningStore:
             raise ValueError(
                 f"Invalid teaching-stage transition: {current.teaching_stage} -> {next_stage}"
             )
-        status = "completed" if next_stage == "completed" else current.status
+        status = "completed" if next_stage == "completed" else "active"
         with self.connection:
             self.connection.execute(
                 "UPDATE tutor_sessions SET teaching_stage = ?, status = ?, updated_at = ? "
@@ -568,11 +737,178 @@ class LearningStore:
             for row in rows
         ]
 
+    def set_daily_budget(self, minutes: int) -> int:
+        _validate_minutes(minutes, "Daily study budget")
+        with self.connection:
+            self.connection.execute(
+                "UPDATE tutor_settings SET daily_budget_minutes = ? WHERE id = 1",
+                (minutes,),
+            )
+        return minutes
+
+    def daily_budget(self) -> int:
+        row = self.connection.execute(
+            "SELECT daily_budget_minutes FROM tutor_settings WHERE id = 1"
+        ).fetchone()
+        if row is None:
+            raise RuntimeError("Tutor settings are missing")
+        return row["daily_budget_minutes"]
+
+    def record_study_minutes(
+        self,
+        minutes: int,
+        *,
+        study_date: date | None = None,
+    ) -> StudySummary:
+        _validate_minutes(minutes, "Study time")
+        day = study_date or datetime.now(timezone.utc).date()
+        if type(day) is not date:
+            raise ValueError("Study date must be a calendar date")
+        day_text = day.isoformat()
+        with self.connection:
+            inserted = self.connection.execute(
+                """INSERT INTO study_days (study_date, minutes) VALUES (?, ?)
+                   ON CONFLICT(study_date) DO UPDATE SET
+                    minutes = study_days.minutes + excluded.minutes
+                   WHERE study_days.minutes + excluded.minutes <= 1440""",
+                (day_text, minutes),
+            )
+            if inserted.rowcount == 0:
+                raise ValueError("Recorded study time cannot exceed 1440 minutes per day")
+        return self.study_summary(today=day)
+
+    def study_summary(self, *, today: date | None = None) -> StudySummary:
+        current_day = today or datetime.now(timezone.utc).date()
+        if type(current_day) is not date:
+            raise ValueError("Study summary date must be a calendar date")
+        rows = self.connection.execute(
+            "SELECT study_date, minutes FROM study_days ORDER BY study_date DESC"
+        ).fetchall()
+        minutes_by_day = {date.fromisoformat(row["study_date"]): row["minutes"] for row in rows}
+        streak_day = current_day if current_day in minutes_by_day else current_day - timedelta(days=1)
+        streak = 0
+        while streak_day in minutes_by_day:
+            streak += 1
+            streak_day -= timedelta(days=1)
+        return StudySummary(
+            current_day.isoformat(),
+            minutes_by_day.get(current_day, 0),
+            self.daily_budget(),
+            streak,
+            sum(minutes_by_day.values()),
+        )
+
+    def course_estimate(self, course_id: str) -> CourseEstimate:
+        self.get_course(course_id)
+        row = self.connection.execute(
+            """SELECT COUNT(*) AS total_lessons,
+                      COALESCE(SUM(CASE WHEN p.status = 'completed' THEN 1 ELSE 0 END), 0)
+                          AS completed_lessons,
+                      COALESCE(SUM(CASE WHEN p.status = 'completed' THEN 0
+                                        ELSE l.estimated_minutes END), 0) AS remaining_minutes
+               FROM lessons l LEFT JOIN learning_progress p ON p.lesson_id = l.id
+               WHERE l.course_id = ?""",
+            (course_id,),
+        ).fetchone()
+        return CourseEstimate(
+            course_id,
+            row["total_lessons"],
+            row["completed_lessons"],
+            row["remaining_minutes"],
+        )
+
+    def export_data(self) -> dict[str, object]:
+        courses: list[dict[str, object]] = []
+        for course in reversed(self.courses()):
+            lesson_data: list[dict[str, object]] = []
+            for lesson in self.lessons(course.id):
+                progress = self.progress(lesson.id)
+                quiz = self.connection.execute(
+                    "SELECT question, hint FROM lesson_quizzes WHERE lesson_id = ?",
+                    (lesson.id,),
+                ).fetchone()
+                attempts = self.connection.execute(
+                    """SELECT score, created_at FROM assessment_attempts
+                       WHERE lesson_id = ? ORDER BY created_at""",
+                    (lesson.id,),
+                ).fetchall()
+                lesson_data.append(
+                    {
+                        "id": lesson.id,
+                        "title": lesson.title,
+                        "objectives": list(lesson.objectives),
+                        "content": lesson.content,
+                        "position": lesson.position,
+                        "estimated_minutes": lesson.estimated_minutes,
+                        "progress": {
+                            "status": progress.status,
+                            "mastery_score": progress.mastery_score,
+                            "interval_days": progress.interval_days,
+                            "repetitions": progress.repetitions,
+                            "next_review_at": progress.next_review_at,
+                            "last_assessment_at": progress.last_assessment_at,
+                        },
+                        "assessments": [dict(item) for item in attempts],
+                        "quiz": (
+                            {"question": quiz["question"], "hint": quiz["hint"]}
+                            if quiz
+                            else None
+                        ),
+                    }
+                )
+            courses.append(
+                {
+                    "id": course.id,
+                    "title": course.title,
+                    "description": course.description,
+                    "language": course.language,
+                    "difficulty": course.difficulty,
+                    "created_at": course.created_at,
+                    "lessons": lesson_data,
+                }
+            )
+        days = self.connection.execute(
+            "SELECT study_date, minutes FROM study_days ORDER BY study_date"
+        ).fetchall()
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "exported_at": _now(),
+            "daily_budget_minutes": self.daily_budget(),
+            "study_days": [dict(row) for row in days],
+            "courses": courses,
+        }
+
+    def write_export(self, path: Path) -> Path:
+        destination = path.expanduser()
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(self.export_data(), ensure_ascii=False, indent=2) + "\n"
+        descriptor = os.open(
+            destination,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+            stat.S_IRUSR | stat.S_IWUSR,
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                output.write(payload)
+        except BaseException:
+            destination.unlink(missing_ok=True)
+            raise
+        return destination
+
+    def default_export_path(self) -> Path:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        return data_dir() / "exports" / f"tutor-progress-{stamp}-{uuid4().hex[:8]}.json"
+
 
 def _required(value: str, label: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{label} must not be empty")
     return value.strip()
+
+
+def _validate_minutes(value: int, label: str) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 1440:
+        raise ValueError(f"{label} must be a whole number between 1 and 1440")
 
 
 def _normalize_answer(value: str) -> str:
