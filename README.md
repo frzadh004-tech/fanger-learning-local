@@ -264,6 +264,16 @@ support streamed text and native function/tool calls where the provider
 supports them; unsupported providers currently have no text-based tool-call
 fallback. The project index is bounded but does not yet cache incrementally.
 
+Build and Plan also provide model-callable `ask_user`, `update_todos`,
+`list_skills`, and `load_skill` tools. Skills are read only from bounded
+project-local `SKILL.md` files in `skills/`, `.agents/skills/`,
+`.claude/skills/`, `.opencode/skills/`, or `.fanger/skills/`; their contents
+are treated as untrusted guidance. Build can propose an `apply_patch` with up
+to 20 exact replacements in one file, shown for approval before any write.
+These additions do not change provider API keys, base URLs, or profiles.
+Remote MCP servers, plugins, browser automation, web search/fetch, arbitrary
+code execution, and autonomous subagents are not enabled.
+
 Useful Python assistant shortcuts: `Ctrl+P` opens commands, `Ctrl+N` starts a
 session, `Ctrl+R` searches prompt history, `Ctrl+A` cycles agents, `Ctrl+B`
 toggles context, `Ctrl+T` toggles the Build file tree, `Tab` toggles Build/Plan

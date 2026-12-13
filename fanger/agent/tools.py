@@ -20,7 +20,11 @@ MAX_FILE_BYTES = 200 * 1024
 MAX_OUTPUT = 20 * 1024
 MAX_SCAN_ENTRIES = 10_000
 MAX_SCAN_FILES = 2_000
+MAX_SKILL_BYTES = 50 * 1024
+MAX_SKILLS = 100
+MAX_SKILL_SCAN_ENTRIES = 1_000
 SKIPPED_SCAN_DIRS = {".git", ".venv", "venv", "node_modules", "target", "__pycache__"}
+SKILL_DIRECTORIES = ("skills", ".agents/skills", ".claude/skills", ".opencode/skills", ".fanger/skills")
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,63 @@ class ProjectTools:
         if truncated:
             results.append(f"Directory listing stopped at {MAX_SCAN_FILES} entries.")
         return results
+
+    def list_skills(self) -> list[str]:
+        """List bounded Markdown skills in supported project-local locations."""
+        results: list[str] = []
+        visited_entries = 0
+        for directory in SKILL_DIRECTORIES:
+            root = self.sandbox.root / directory
+            if (
+                not root.is_dir()
+                or root.resolve() != root
+                or self.ignore.matches(root)
+            ):
+                continue
+            pending = [root]
+            while pending and len(results) < MAX_SKILLS:
+                current = pending.pop()
+                try:
+                    with os.scandir(current) as iterator:
+                        entries = sorted(iterator, key=lambda entry: entry.name)
+                except OSError as error:
+                    raise OSError(f"Unable to list skills in {current}: {error}") from error
+                for entry in entries:
+                    visited_entries += 1
+                    if visited_entries > MAX_SKILL_SCAN_ENTRIES:
+                        return sorted(results)
+                    path = Path(entry.path)
+                    if entry.is_symlink() or self.ignore.matches(path):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(path)
+                    elif entry.is_file(follow_symlinks=False) and entry.name == "SKILL.md":
+                        results.append(path.relative_to(self.sandbox.root).as_posix())
+                        if len(results) == MAX_SKILLS:
+                            break
+        return sorted(results)
+
+    def load_skill(self, path: str) -> str:
+        """Read a bounded SKILL.md from a supported project-local skill folder."""
+        normalized = Path(path).as_posix()
+        if not normalized.endswith("/SKILL.md") or not any(
+            normalized.startswith(f"{directory}/") for directory in SKILL_DIRECTORIES
+        ):
+            raise ValueError("Skill path must point to SKILL.md in a supported skill directory")
+        target = self.sandbox.resolve(normalized)
+        candidate = self.sandbox.root
+        for part in target.relative_to(self.sandbox.root).parts:
+            candidate = candidate / part
+            if candidate.is_symlink():
+                raise PermissionError("Skill paths cannot follow symlinks")
+        if self.ignore.matches(target) or self.sandbox.warn_sensitive(target):
+            raise PermissionError("Ignored or sensitive skill files are not available")
+        if not target.is_file() or target.stat().st_size > MAX_SKILL_BYTES:
+            raise ValueError("Skill file is missing or exceeds the 50 KB limit")
+        content = target.read_text(encoding="utf-8")
+        if "\x00" in content:
+            raise ValueError("Skill file must be text")
+        return content
 
     def glob(self, pattern: str) -> list[str]:
         """Return project-relative paths matching a glob pattern."""
@@ -199,6 +260,37 @@ class ProjectTools:
         return Proposal(
             "edit", target, before, after,
         )
+
+    def propose_patch(
+        self,
+        mode: str,
+        path: str,
+        edits: list[tuple[str, str]],
+    ) -> Proposal:
+        """Prepare multiple exact replacements in one file as one approval."""
+        require_build(mode, "edit")
+        if not 1 <= len(edits) <= 20:
+            raise ValueError("A patch must contain between 1 and 20 edits")
+        target = self.sandbox.resolve(path, for_write=True)
+        if self.sandbox.warn_sensitive(target):
+            raise PermissionError("Sensitive environment files cannot be modified by the assistant")
+        if target.stat().st_size > MAX_FILE_BYTES:
+            raise ValueError("File exceeds the 200 KB context limit")
+        before = target.read_text(encoding="utf-8")
+        after = before
+        seen_old: set[str] = set()
+        for old, new in edits:
+            if not old:
+                raise ValueError("Patch search text must not be empty")
+            if old in seen_old:
+                raise ValueError("Patch search blocks must be unique")
+            seen_old.add(old)
+            if after.count(old) != 1:
+                raise ValueError("Each patch search block must match exactly once")
+            after = after.replace(old, new, 1)
+            if len(after.encode("utf-8")) > MAX_FILE_BYTES:
+                raise ValueError("Patched file exceeds the 200 KB context limit")
+        return Proposal("edit", target, before, after)
 
     def propose_write(self, mode: str, path: str, content: str) -> Proposal:
         """Propose a full file write without changing the filesystem."""

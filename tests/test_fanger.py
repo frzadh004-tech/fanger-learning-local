@@ -16,7 +16,7 @@ from fanger.agent.agents import agent_prompt
 from fanger.agent.demo_client import respond as demo_respond
 from fanger.agent.ignore import ProjectIgnore
 from fanger.agent.index import ProjectIndex
-from fanger.agent.orchestrator import READ_TOOL_SCHEMAS, ToolExecutor
+from fanger.agent.orchestrator import PLAN_TOOL_SCHEMAS, READ_TOOL_SCHEMAS, ToolExecutor
 from fanger.agent.permissions import PermissionDenied, require_build
 from fanger.agent.provider import ProviderEvent, ProviderProbe, ToolCall, probe_provider, stream_events
 from fanger.agent.redaction import redact, redact_secrets
@@ -98,6 +98,153 @@ def test_plan_tool_set_contains_only_read_operations() -> None:
         if isinstance(schema.get("function"), dict)
     }
     assert names == {"list_dir", "glob", "grep", "read_file"}
+
+
+def test_plan_tools_include_questions_and_bounded_local_skills_only() -> None:
+    names = {
+        schema["function"]["name"]
+        for schema in PLAN_TOOL_SCHEMAS
+        if isinstance(schema.get("function"), dict)
+    }
+    assert names == {
+        "list_dir",
+        "glob",
+        "grep",
+        "read_file",
+        "ask_user",
+        "list_skills",
+        "load_skill",
+        "update_todos",
+    }
+
+
+def test_project_skills_are_bounded_local_markdown_and_respect_ignore_rules(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    skills = root / ".agents" / "skills" / "review"
+    skills.mkdir(parents=True)
+    skill_file = skills / "SKILL.md"
+    skill_file.write_text("# Review\nCheck tests and edge cases.\n", encoding="utf-8")
+    ignored = root / "skills" / "ignored"
+    ignored.mkdir(parents=True)
+    (ignored / "SKILL.md").write_text("ignored", encoding="utf-8")
+    (root / ".gitignore").write_text("skills/ignored/\n", encoding="utf-8")
+    tools = ProjectTools(root)
+    assert tools.list_skills() == [".agents/skills/review/SKILL.md"]
+    assert tools.load_skill(".agents/skills/review/SKILL.md") == (
+        "# Review\nCheck tests and edge cases.\n"
+    )
+    with pytest.raises(ValueError, match="supported skill directory"):
+        tools.load_skill("README.md")
+    with pytest.raises(PermissionError, match="Ignored"):
+        tools.load_skill("skills/ignored/SKILL.md")
+
+
+def test_update_todos_tool_validates_and_returns_structured_list(tmp_path: Path) -> None:
+    executor = ToolExecutor(tmp_path)
+    proposal = executor.prepare(
+        "update_todos",
+        json.dumps(
+            {
+                "todos": [
+                    {"id": "inspect", "content": "Inspect repository", "status": "completed"},
+                    {"id": "test", "content": "Run focused tests", "status": "in_progress"},
+                ]
+            }
+        ),
+        "plan",
+    )
+    assert not isinstance(proposal, str)
+    assert proposal.action == "todo"
+    assert json.loads(proposal.after)[1]["status"] == "in_progress"
+    with pytest.raises(ValueError, match="unique"):
+        executor.prepare(
+            "update_todos",
+            json.dumps(
+                {
+                    "todos": [
+                        {"id": "same", "content": "First", "status": "pending"},
+                        {"id": "same", "content": "Second", "status": "pending"},
+                    ]
+                }
+            ),
+            "plan",
+        )
+
+
+def test_apply_patch_tool_proposes_atomic_multi_edit_and_respects_plan_mode(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    target = root / "example.py"
+    target.write_text("first = 1\nsecond = 2\n", encoding="utf-8")
+    executor = ToolExecutor(root)
+    proposal = executor.prepare(
+        "apply_patch",
+        json.dumps(
+            {
+                "path": "example.py",
+                "edits": [
+                    {"old": "first = 1", "new": "first = 10"},
+                    {"old": "second = 2", "new": "second = 20"},
+                ],
+            }
+        ),
+        "build",
+    )
+    assert not isinstance(proposal, str)
+    assert target.read_text(encoding="utf-8") == "first = 1\nsecond = 2\n"
+    executor.commit(proposal)
+    assert target.read_text(encoding="utf-8") == "first = 10\nsecond = 20\n"
+
+    with pytest.raises(PermissionDenied):
+        executor.prepare(
+            "apply_patch",
+            json.dumps(
+                {"path": "example.py", "edits": [{"old": "first = 10", "new": "blocked"}]}
+            ),
+            "plan",
+        )
+    with pytest.raises(ValueError, match="match exactly once"):
+        executor.prepare(
+            "apply_patch",
+            json.dumps(
+                {"path": "example.py", "edits": [{"old": "missing", "new": "blocked"}]}
+            ),
+            "build",
+        )
+
+
+def test_question_tool_waits_for_user_answer(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    executor = ToolExecutor(tmp_path)
+    question = executor.prepare(
+        "ask_user",
+        json.dumps({"question": "Which option?", "options": ["A", "B"]}),
+        "build",
+    )
+    assert not isinstance(question, str)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            answer_task = asyncio.create_task(app._approve_tool(executor, question))
+            await pilot.pause()
+            assert app.screen.__class__.__name__ == "InputModal"
+            await pilot.click("#modal-input")
+            await pilot.press(*list("Option B"), "enter")
+            await pilot.pause()
+            assert await answer_task == "Option B"
+
+    asyncio.run(run())
 
 
 def test_diff_generation_and_undo(tmp_path: Path) -> None:

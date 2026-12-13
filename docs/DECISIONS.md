@@ -51,6 +51,13 @@
   receive only files the user explicitly attaches with `@path`.
 - Gate every mutation and shell execution through a user-visible approval
   decision. Plan/read-only mode must reject writes regardless of model output.
+- Expose interactive questions, per-conversation todo updates, and project-local
+  Markdown skills in Build/Plan. Skill files are untrusted context, size-bounded,
+  Git-ignore-aware, and may not override permission or safety policy. A
+  multi-edit patch remains one compare-before-write proposal requiring approval.
+- Do not add remote MCP/plugin execution, browser automation, web fetching,
+  arbitrary code execution, or autonomous child agents without an explicit
+  security and permission design.
 - Do not log API-key values or raw provider payloads. Redact credentials and
   surface actionable, sanitized errors rather than success-shaped fallbacks.
 

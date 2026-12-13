@@ -99,6 +99,7 @@
   "confirm.delete": "Delete this session? This cannot be undone.",
   "message.empty": "Type a request or use a slash command.",
   "tool.rejected": "The requested action was rejected.",
+  "tool.todo.title": "Task list",
   "file.viewer": "File viewer",
   "file.edit": "Enable file editing",
   "file.unsaved": " [unsaved]",

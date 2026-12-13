@@ -29,7 +29,7 @@ from fanger.agent.edits import AcceptedEdit, EditHistory
 from fanger.agent.index import ProjectIndex
 from fanger.agent.orchestrator import (
     MAX_TOOL_ROUNDS,
-    READ_TOOL_SCHEMAS,
+    PLAN_TOOL_SCHEMAS,
     TOOL_SCHEMAS,
     ToolExecutor,
 )
@@ -825,7 +825,7 @@ class FangerApp(App[None]):
                     )
                 )
                 offered_tools = (
-                    TOOL_SCHEMAS if self.mode == "build" else READ_TOOL_SCHEMAS
+                    TOOL_SCHEMAS if self.mode == "build" else PLAN_TOOL_SCHEMAS
                 )
                 executor = ToolExecutor(self.project_root)
                 for round_number in range(MAX_TOOL_ROUNDS):
@@ -1025,8 +1025,39 @@ class FangerApp(App[None]):
         return None
 
     async def _approve_tool(self, executor: ToolExecutor, proposal: Proposal) -> str:
-        if self.session.agent != "build" or self.mode != "build":
+        if self.session.agent != "build":
             return "Rejected because Build mode is no longer active."
+        if self.mode != "build" and (
+            self.mode != "plan" or proposal.action not in {"question", "todo"}
+        ):
+            return "Rejected because Build mode is no longer active."
+        if proposal.action == "todo":
+            todos = json.loads(proposal.after)
+            if not isinstance(todos, list) or not todos:
+                raise ValueError("Todo tool payload is invalid")
+            lines = [
+                f"[{'x' if task['status'] == 'completed' else '>' if task['status'] == 'in_progress' else ' '}] "
+                f"{task['content']}"
+                for task in todos
+            ]
+            self.notify(
+                "\n".join(lines),
+                title=t("tool.todo.title", self.language),
+                timeout=12,
+                markup=False,
+            )
+            return json.dumps({"todos": todos, "updated": True}, ensure_ascii=False)
+        if proposal.action == "question":
+            raw_options = json.loads(proposal.warning)
+            if not isinstance(raw_options, list) or any(
+                not isinstance(option, str) for option in raw_options
+            ):
+                raise ValueError("Question tool options are invalid")
+            prompt = proposal.after
+            if raw_options:
+                prompt += "\n\nOptions: " + " · ".join(raw_options)
+            answer = await self._ask_permission(InputModal(prompt))
+            return answer if answer is not None else "User skipped the question."
         if proposal.action == "shell":
             decision = await self._ask_permission(
                 PermissionDialog(
@@ -1066,8 +1097,8 @@ class FangerApp(App[None]):
         self.query_one("#changed-files", Static).update(changed)
         return f"Approved and applied changes to {relative}."
 
-    async def _ask_permission(self, screen: PermissionDialog) -> str | None:
-        """Await a modal decision without requiring a Textual worker context."""
+    async def _ask_permission(self, screen: ModalScreen[str | None]) -> str | None:
+        """Await a modal result without requiring a Textual worker context."""
         future: asyncio.Future[str | None] = asyncio.get_running_loop().create_future()
 
         def finish(result: str | None) -> None:
