@@ -13,11 +13,13 @@ import pytest
 
 from fanger.agent.edits import AcceptedEdit, EditHistory
 from fanger.agent.agents import agent_prompt
+from fanger.agent.course_builder import course_topic_from_request, generate_course, parse_course
 from fanger.agent.demo_client import respond as demo_respond
 from fanger.agent.ignore import ProjectIgnore
 from fanger.agent.index import ProjectIndex
 from fanger.agent.orchestrator import PLAN_TOOL_SCHEMAS, READ_TOOL_SCHEMAS, ToolExecutor
 from fanger.agent.permissions import PermissionDenied, require_build
+from fanger.agent.python_lab import install_python_packages, run_python
 from fanger.agent.provider import ProviderEvent, ProviderProbe, ToolCall, probe_provider, stream_events
 from fanger.agent.redaction import redact, redact_secrets
 from fanger.agent.sandbox import ProjectSandbox, SandboxViolation
@@ -27,7 +29,7 @@ from fanger.commands.slash import parse_slash
 from fanger.config import FangerConfig, ProviderProfile, validate_provider_url
 from fanger.i18n import _load
 from fanger.storage.history import PromptHistoryStore
-from fanger.storage.learning import LearningStore
+from fanger.storage.learning import CourseDraft, LearningStore, LessonDraft, QuizDraft
 from fanger.storage.credentials import CredentialStore
 from fanger.storage.sessions import Message, Session, SessionStore
 from fanger.themes import REQUIRED_KEYS, REQUIRED_MARKDOWN, REQUIRED_SYNTAX, load_themes, validate_theme
@@ -935,7 +937,7 @@ def test_learning_store_persists_courses_progress_and_teaching_stages(tmp_path: 
     assert restored.get_lesson(lesson.id).objectives == ("Name values", "Assign a value")
     assert restored.tutor_session("conversation-1").teaching_stage == "example"
     assert restored.progress(lesson.id).mastery_score == pytest.approx(0.75)
-    assert restored.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert restored.connection.execute("PRAGMA user_version").fetchone()[0] == 5
     restored.close()
 
 
@@ -984,6 +986,311 @@ def test_course_outline_and_lesson_material_are_validated_and_persisted(
     assert persisted.content == material.content
     assert persisted.objectives == material.objectives
     store.close()
+
+
+def _sample_course_draft() -> CourseDraft:
+    return CourseDraft(
+        title="Python from zero",
+        description="A short introduction to Python.",
+        language="en",
+        difficulty="beginner",
+        lessons=tuple(
+            LessonDraft(
+                title=f"Lesson {index}",
+                objectives=("Understand one concept", "Apply the concept"),
+                content=f"## Lesson {index}\n\nA short explanation.",
+                estimated_minutes=10,
+                code_example=f"print({index})",
+                quiz=QuizDraft(
+                    question=f"What does lesson {index} teach?",
+                    accepted_answers=(f"concept {index}",),
+                    hint="Review the example.",
+                ),
+                packages=("rich",) if index == 1 else (),
+            )
+            for index in range(1, 5)
+        ),
+    )
+
+
+def test_generated_course_curriculum_persists_short_lessons_code_and_quizzes(
+    tmp_path: Path,
+) -> None:
+    store = LearningStore(tmp_path / "learning.sqlite3")
+
+    course = store.create_course_curriculum(_sample_course_draft())
+
+    lessons = store.lessons(course.id)
+    assert len(lessons) == 4
+    assert lessons[0].estimated_minutes == 10
+    assert lessons[0].code_example == "print(1)"
+    assert lessons[0].packages == ("rich",)
+    assert lessons[0].content.startswith("## Lesson 1")
+    store.start_tutor_session("generated-course-chat", course.id, lessons[0].id)
+    quiz = store.quiz_prompt(lessons[0].id)
+    assert quiz.question == "What does lesson 1 teach?"
+    assert store.grade_quiz("generated-course-chat", "concept 1").correct
+    with pytest.raises(ValueError, match="between 4 and 12 lessons"):
+        store.create_course_curriculum(
+            CourseDraft("Invalid", "", "en", "beginner", ())
+        )
+    store.close()
+
+
+def test_course_request_detection_and_generated_course_validation() -> None:
+    assert course_topic_from_request("می‌خوام دورهٔ راست رو بسازی") == "راست"
+    assert course_topic_from_request("می‌خوام دورهٔ Python رو") == "Python"
+    assert course_topic_from_request("من میخوام انگلیسی یاد بگیرم") == "انگلیسی"
+    assert course_topic_from_request("I want to learn English") == "English"
+    assert course_topic_from_request("Explain what a course is") is None
+
+    data = {
+        "title": "Python basics",
+        "description": "Start learning Python.",
+        "lessons": [
+            {
+                "title": f"Lesson {index}",
+                "objectives": ["Explain the concept", "Use the concept"],
+                "content": "A concise lesson.",
+                "estimated_minutes": 10,
+                "code_example": f"print({index})",
+                "quiz": {
+                    "question": "What is the answer?",
+                    "accepted_answers": ["42"],
+                    "hint": "Review the example.",
+                },
+            }
+            for index in range(4)
+        ],
+    }
+    draft = parse_course(json.dumps(data), language="en", difficulty="beginner")
+    assert len(draft.lessons) == 4
+    assert draft.lessons[0].quiz.accepted_answers == ("42",)
+    data["lessons"][0]["estimated_minutes"] = 60
+    with pytest.raises(ValueError, match="5 to 15 minutes"):
+        parse_course(json.dumps(data), language="en", difficulty="beginner")
+
+
+def test_tokenharbor_preset_configures_its_base_url_and_key_environment(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._configure_provider()
+            await pilot.pause()
+            preset = app.screen.query_one("#provider-preset")
+            preset.value = "tokenharbor"
+            await pilot.pause()
+            assert app.screen.query_one("#provider-base-url").value == "https://tokenharbor.ai/v1"
+
+    asyncio.run(run())
+    app.learning.close()
+
+
+def test_course_builder_falls_back_when_provider_rejects_json_format() -> None:
+    payload = {
+        "title": "Python basics",
+        "description": "A first course.",
+        "lessons": [
+            {
+                "title": f"Lesson {index}",
+                "objectives": ["Explain one idea", "Use one idea"],
+                "content": "Short lesson content.",
+                "estimated_minutes": 10,
+                "code_example": f"print({index})",
+                "packages": [],
+                "quiz": {
+                    "question": "What is the answer?",
+                    "accepted_answers": ["42"],
+                    "hint": "Review the example.",
+                },
+            }
+            for index in range(4)
+        ],
+    }
+
+    async def run() -> None:
+        call_count = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal call_count
+            call_count += 1
+            body = json.loads(request.content)
+            if call_count == 1:
+                assert "response_format" in body
+                return httpx.Response(422, json={"error": {"message": "unsupported format"}})
+            assert "response_format" not in body
+            return httpx.Response(
+                200,
+                json={"choices": [{"message": {"content": json.dumps(payload)}}]},
+            )
+
+        course = await generate_course(
+            "https://tokenharbor.ai/v1",
+            "test-key",
+            "test-model",
+            "Python",
+            "en",
+            "beginner",
+            transport=httpx.MockTransport(handler),
+        )
+        assert call_count == 2
+        assert len(course.lessons) == 4
+
+    asyncio.run(run())
+
+
+def test_course_builder_requests_json_and_validates_provider_response() -> None:
+    payload = {
+        "title": "Python basics",
+        "description": "A first course.",
+        "lessons": [
+            {
+                "title": f"Lesson {index}",
+                "objectives": ["Explain one idea", "Use one idea"],
+                "content": "Short lesson content.",
+                "estimated_minutes": 10,
+                "code_example": f"print({index})",
+                "quiz": {
+                    "question": "What is the answer?",
+                    "accepted_answers": ["42"],
+                    "hint": "Review the example.",
+                },
+            }
+            for index in range(4)
+        ],
+    }
+
+    async def run() -> None:
+        def handler(request: httpx.Request) -> httpx.Response:
+            assert request.url.path == "/v1/chat/completions"
+            assert request.headers["Authorization"] == "Bearer test-key"
+            body = json.loads(request.content)
+            assert body["response_format"] == {"type": "json_object"}
+            assert "5-15 minutes" in body["messages"][1]["content"]
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"message": {"content": json.dumps(payload)}},
+                    ]
+                },
+            )
+
+        course = await generate_course(
+            "https://provider.test/v1",
+            "test-key",
+            "test-model",
+            "Python",
+            "en",
+            "beginner",
+            transport=httpx.MockTransport(handler),
+        )
+        assert course.title == "Python basics"
+        assert len(course.lessons) == 4
+
+    asyncio.run(run())
+
+
+def test_ai_course_request_builds_persisted_curriculum_and_opens_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+    from fanger.ui.learning_workspace import LearningWorkspace
+    from fanger.ui.prompt_input import PromptSubmitted
+
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+    app.session.agent = "tutor"
+    monkeypatch.setattr(app, "_provider_configured", lambda: True)
+    monkeypatch.setattr(app, "_provider_api_key", lambda profile=None: "test-key")
+
+    async def fake_generate(*args: object, **kwargs: object) -> CourseDraft:
+        return _sample_course_draft()
+
+    monkeypatch.setattr(app_module, "generate_course", fake_generate)
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            await app.on_prompt_submitted(PromptSubmitted("می‌خوام دورهٔ Python رو"))
+            await pilot.pause()
+            assert isinstance(app.screen, LearningWorkspace)
+            course = learning.get_course(app.session.course_id or "")
+            lessons = learning.lessons(course.id)
+            assert course.title == "Python from zero"
+            assert len(lessons) == 4
+            assert app.session.agent == "tutor"
+            assert app.session.lesson_id == lessons[0].id
+            assert app.screen.query_one("#learning-content").is_attached
+            assert app.screen.query_one("#learning-code").text == "print(1)"
+            assert app.screen.query_one("#learning-packages").value == "rich"
+            await pilot.click("#learning-run")
+            for _ in range(20):
+                await pilot.pause(0.05)
+                if "print(1)" not in str(app.screen.query_one("#learning-output").render()):
+                    break
+            assert "1" in str(app.screen.query_one("#learning-output").render())
+            app.screen.query_one("#learning-packages").value = "requests"
+            await pilot.click("#learning-install")
+            await pilot.pause()
+            assert app.screen.query_one("#package-approve").is_attached
+            await pilot.click("#package-cancel")
+            await pilot.pause()
+            assert "cancelled" in str(app.screen.query_one("#learning-output").render())
+            await pilot.click("#learning-quiz")
+            await pilot.pause()
+            await pilot.click("#modal-input")
+            await pilot.press(*list("concept 1"), "enter")
+            await pilot.pause()
+            assert learning.progress(lessons[0].id).status == "completed"
+            assert isinstance(app.screen, LearningWorkspace)
+
+    asyncio.run(run())
+    learning.close()
+
+
+def test_python_lab_executes_without_project_files_or_network(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.paths
+
+    monkeypatch.setattr(fanger.paths, "data_dir", lambda: tmp_path / "private-data")
+    private_file = tmp_path / "project-secret.txt"
+    private_file.write_text("must not be visible", encoding="utf-8")
+    code = (
+        "print('output:', 6 * 7)\n"
+        f"try:\n    open({str(private_file)!r}).read()\n"
+        "except OSError:\n    print('project access blocked')\n"
+        "import socket\n"
+        "try:\n    socket.create_connection(('1.1.1.1', 80), timeout=1)\n"
+        "except OSError:\n    print('network blocked')\n"
+    )
+
+    output = asyncio.run(run_python(code, course_id="course-test"))
+
+    assert "output: 42" in output
+    assert "project access blocked" in output
+    assert "network blocked" in output
+    assert "must not be visible" not in output
+    with pytest.raises(ValueError, match="Package names"):
+        asyncio.run(install_python_packages(["--index-url=bad"], course_id="course-test"))
 
 
 def test_tutor_session_restarts_reset_state_and_completed_stage_reactivates(
@@ -1059,6 +1366,8 @@ def test_learning_store_migrates_existing_version_one_database(tmp_path: Path) -
     with store.connection:
         store.connection.execute("DROP TABLE study_days")
         store.connection.execute("DROP TABLE tutor_settings")
+        store.connection.execute("ALTER TABLE lessons DROP COLUMN packages_json")
+        store.connection.execute("ALTER TABLE lessons DROP COLUMN code_example")
         store.connection.execute("ALTER TABLE lessons DROP COLUMN estimated_minutes")
         store.connection.execute("DROP TABLE quiz_attempts")
         store.connection.execute("DROP TABLE lesson_quizzes")
@@ -1067,7 +1376,7 @@ def test_learning_store_migrates_existing_version_one_database(tmp_path: Path) -
 
     migrated = LearningStore(path)
     assert migrated.get_course(course.id).title == "Existing course"
-    assert migrated.connection.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert migrated.connection.execute("PRAGMA user_version").fetchone()[0] == 5
     assert migrated.connection.execute(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'lesson_quizzes'"
     ).fetchone()
@@ -1193,6 +1502,7 @@ def test_tutor_quiz_ui_grades_without_adding_answer_to_chat_history(tmp_path: Pa
             assert learning.connection.execute(
                 "SELECT correct FROM quiz_attempts"
             ).fetchone()[0] == 1
+            assert learning.progress(lesson.id).status == "completed"
             assert all("value equals 3" not in item.content for item in app.session.messages)
 
     asyncio.run(run())
@@ -1289,6 +1599,35 @@ def test_provider_setup_uses_environment_key_and_selects_model(
     saved_text = saved_config.read_text(encoding="utf-8")
     assert "unit-test-provider-value" not in saved_text
     assert 'api_key_env = ""' in saved_text
+
+
+def test_provider_setup_mounts_with_custom_preset(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    profile = ProviderProfile(
+        base_url="https://custom.example.test/v1",
+        preset="custom",
+    )
+    config = FangerConfig(
+        provider=profile,
+        providers={"custom-profile": profile},
+        active_provider="custom-profile",
+    )
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._configure_provider()
+            await pilot.pause()
+            preset = app.screen.query_one("#provider-preset")
+            assert preset.value == "custom"
+
+    asyncio.run(run())
 
 
 def test_provider_profile_config_migrates_legacy_and_roundtrips(tmp_path: Path) -> None:
@@ -1932,6 +2271,13 @@ def test_lessons_command_lists_saved_courses_and_restores_each_tutor_chat(
     basics = learning.create_lesson(course.id, "Basics")
     phrases = learning.create_lesson(course.id, "Common phrases")
     sessions = SessionStore(tmp_path / "sessions")
+    empty_tutor_session = Session(
+        agent="tutor",
+        project_root=str(tmp_path.resolve()),
+        course_id=course.id,
+        lesson_id=basics.id,
+    )
+    sessions.save(empty_tutor_session)
     app = FangerApp(
         tmp_path,
         config=FangerConfig(),
@@ -1952,9 +2298,12 @@ def test_lessons_command_lists_saved_courses_and_restores_each_tutor_chat(
         async with app.run_test() as pilot:
             await choose_lesson(pilot, "English / Basics")
             basics_session_id = app.session.id
+            assert basics_session_id == empty_tutor_session.id
             assert app.session.agent == "tutor"
             assert app.session.lesson_id == basics.id
             assert not app.session.messages
+            assert not app.query_one("#home").has_class("hidden")
+            assert app.query_one("#session-view").has_class("hidden")
             app.session.messages.extend(
                 [
                     Message("user", "Teach me greetings"),
@@ -2030,11 +2379,80 @@ def test_agent_switch_restores_separate_project_sessions(tmp_path: Path) -> None
             chat_session_id = app.session.id
             assert app.session.agent == "chat"
             assert app.session.messages == []
+            assert not app.query_one("#home").has_class("hidden")
+            assert app.query_one("#session-view").has_class("hidden")
             assert not app.query_one("#file-tree").display
             app._switch_agent("build")
             await pilot.pause()
             assert app.session.id == build_session.id
             assert app.session.id != chat_session_id
             assert app.session.messages[0].content == "Build-only history"
+            assert app.query_one("#home").has_class("hidden")
+            assert not app.query_one("#session-view").has_class("hidden")
 
     asyncio.run(run())
+
+
+def test_agent_switch_keeps_active_tutor_course_and_chat_session(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    root = tmp_path / "project"
+    root.mkdir()
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    course = learning.create_course("Python")
+    lesson = learning.create_lesson(course.id, "Variables")
+    other_course = learning.create_course("Networking")
+    other_lesson = learning.create_lesson(other_course.id, "Protocols")
+    sessions = SessionStore(tmp_path / "sessions")
+    tutor_session = Session(
+        agent="tutor",
+        project_root=str(root.resolve()),
+        course_id=course.id,
+        lesson_id=lesson.id,
+        messages=[Message("assistant", "Variables lesson history")],
+    )
+    chat_session = Session(
+        agent="chat",
+        project_root=str(root.resolve()),
+        messages=[Message("assistant", "General chat history")],
+    )
+    sessions.save(tutor_session)
+    sessions.save(chat_session)
+    app = FangerApp(
+        root,
+        config=FangerConfig(),
+        session_store=sessions,
+        learning_store=learning,
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._select_lesson(lesson.id)
+            await pilot.pause()
+            assert app.session.id == tutor_session.id
+
+            other_tutor_session = Session(
+                agent="tutor",
+                project_root=str(root.resolve()),
+                course_id=other_course.id,
+                lesson_id=other_lesson.id,
+                messages=[Message("assistant", "Networking lesson history")],
+            )
+            sessions.save(other_tutor_session)
+
+            app._switch_agent("chat")
+            await pilot.pause()
+            assert app.session.id == chat_session.id
+            assert app.session.messages[-1].content == "General chat history"
+
+            app._switch_agent("tutor")
+            await pilot.pause()
+            assert app.session.id == tutor_session.id
+            assert app.session.course_id == course.id
+            assert app.session.lesson_id == lesson.id
+            assert app.session.messages[-1].content == "Variables lesson history"
+
+    asyncio.run(run())
+    learning.close()

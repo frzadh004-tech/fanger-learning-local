@@ -283,23 +283,35 @@ one exists, or starts a separate conversation for that lesson.
 
 Tutor courses and progress are stored in a separate versioned SQLite database
 under Fanger's user data directory; the Rust Academy database and schema are
-unchanged. The Python tutor currently supports course/lesson records, lesson
-selection, teaching-stage progression, self-reported assessments, progress,
-and a basic spaced-review queue. Tutor can run manually authored micro-quizzes
-with a separately stored answer key and exact normalized matching. It does not
-yet provide generated course outlines, validated lesson content, automatically
-generated quizzes, semantic grading, remediation, exams, or a complete offline
-course workflow. Treat self-reported scores as learner input, not verified
-grading. Create an offline outline with
-`/course outline Python :: Values | Functions` and add lesson
-objectives/content with `/lesson material Explain values :: <markdown>`.
-Outlines and lesson material are validated before saving. Use `/study
-<minutes>` to record study time, `/budget <minutes>` to set the daily goal,
-`/plan` to see reviews and estimated remaining lesson time, and `/export
-[path]` to export progress as JSON. Exports omit private quiz answer keys and
-refuse to overwrite existing files.
-In Tutor, define a question with `/quiz new <question> => <answer> | <accepted
-answer>` and run it with `/quiz`; the answer is not added to chat context.
+unchanged. In the Python assistant's Tutor agent, ask for a course directly
+(for example, `می‌خوام دورهٔ راست رو` or `I want to learn English`) or use
+`/course build <topic>`. The active AI provider creates a validated 4–12 lesson
+curriculum with short beginner lessons, measurable objectives, examples, and
+one precisely graded quiz per lesson. The complete course is saved locally
+before its workspace opens. `/course workspace` reopens the selected course;
+`/courses` and `/lessons` remain available for navigation.
+
+The learning workspace has a lesson list, a lesson pane, and a separate
+programming-practice pane. Python examples run only when the learner presses
+**Run Python**. On Linux, Bubblewrap isolates execution from project files,
+home files, and the network, with CPU, memory, file-size, and output limits.
+Package installation is a separate action that requires explicit approval;
+it runs in the course-specific lab without project or home mounts. Internet
+access is enabled only during that approved package-install operation. If
+Bubblewrap is unavailable, code execution is refused rather than run unsafely.
+
+Lesson quizzes keep accepted answers private, use exact normalized matching,
+and record their result in the learning progress system. They are short
+generated knowledge checks, not a substitute for human-reviewed certification
+exams or semantic grading. Tutor context includes the selected lesson and its
+mastery score so the next explanation can adapt to progress. `/study
+<minutes>` records study time, `/budget <minutes>` sets the daily goal, `/plan`
+shows reviews and estimated remaining lesson time, and `/export [path]` exports
+progress as JSON without private answer keys or overwriting existing files.
+Manual workflows remain available through `/course outline` and
+`/lesson material`. In Tutor, `/quiz new <question> => <answer> | <accepted
+answer>` defines a manual quiz; `/quiz` runs it without adding the answer to
+chat context.
 
 Project tree, glob, grep, and indexing honor `.gitignore`; sensitive
 environment files are excluded from AI context. Prompt history is atomically
@@ -316,16 +328,18 @@ project-local `SKILL.md` files in `skills/`, `.agents/skills/`,
 are treated as untrusted guidance. Build can propose an `apply_patch` with up
 to 20 exact replacements in one file, shown for approval before any write.
 These additions do not change provider API keys, base URLs, or profiles.
-Remote MCP servers, plugins, browser automation, web search/fetch, arbitrary
-code execution, and autonomous subagents are not enabled.
+Remote MCP servers, plugins, browser automation, web search/fetch, unrestricted
+host code execution, and autonomous subagents are not enabled. The Python lab
+is a bounded educational environment and does not provide a general shell.
 
 Useful Python assistant shortcuts: `Ctrl+P` opens commands, `Ctrl+N` starts a
 session, `Ctrl+R` searches prompt history, `Ctrl+A` cycles agents, `Ctrl+B`
 toggles context, `Ctrl+T` toggles the Build file tree, `Tab` toggles Build/Plan
 or completes a slash command, `Ctrl+J` inserts a newline, and `Esc` cancels
 generation or closes a dialog. Slash commands include `/new`,
-`/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`, `/course`,
-`/lessons`, `/lesson`, `/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
+`/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`,
+`/course build`, `/course workspace`, `/course outline`, `/lessons`, `/lesson`,
+`/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
 `/plan`, `/study`, `/budget`, `/export`, `/analyze`, `/review-ui`, `/theme`,
 `/lang`, `/mode`, `/think`, `/cd [path]`, `/undo`, `/share`, `/init`, `/help`,
 and `/exit`. `/think` toggles the animated

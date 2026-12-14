@@ -18,7 +18,7 @@ from fanger.storage.credentials import CredentialStore
 
 CONFIG_VERSION = 2
 TOOL_POLICIES = {"auto", "on", "off"}
-PROVIDER_PRESETS = {"openai", "freemodel", "ollama", "lmstudio", "llamacpp", "custom"}
+PROVIDER_PRESETS = {"openai", "freemodel", "tokenharbor", "ollama", "lmstudio", "llamacpp", "custom"}
 
 
 @dataclass

@@ -24,6 +24,7 @@ from textual.worker import WorkerFailed
 
 from fanger import __version__
 from fanger.agent.agents import AGENTS, agent_prompt
+from fanger.agent.course_builder import course_topic_from_request, generate_course
 from fanger.agent.demo_client import respond as demo_respond
 from fanger.agent.edits import AcceptedEdit, EditHistory
 from fanger.agent.index import ProjectIndex
@@ -55,6 +56,7 @@ from fanger.themes import load_themes
 from fanger.ui.file_tree import ProjectTree
 from fanger.ui.diff_view import unified_diff
 from fanger.ui.home import HomeView
+from fanger.ui.learning_workspace import LearningWorkspace
 from fanger.ui.logo import ASCII_LOGO, LOGO
 from fanger.ui.message_view import MessageView
 from fanger.ui.palette import CommandPalette
@@ -161,6 +163,9 @@ class FangerApp(App[None]):
             agent=self.config.ui.default_agent,
             project_root=str(self.project_root),
         )
+        self.agent_session_ids: dict[tuple[str, str], str] = {
+            (str(self.project_root), self.session.agent): self.session.id
+        }
         self.sessions = session_store or SessionStore()
         self.learning = learning_store or LearningStore()
         self.credentials = CredentialStore()
@@ -415,6 +420,7 @@ class FangerApp(App[None]):
             lesson_id=self.session.lesson_id if self.session.agent == "tutor" else None,
             project_root=str(self.project_root),
         )
+        self.agent_session_ids[(str(self.project_root), self.session.agent)] = self.session.id
         if self.session.agent == "tutor" and self.session.course_id and self.session.lesson_id:
             self.learning.start_tutor_session(
                 self.session.id,
@@ -636,6 +642,11 @@ class FangerApp(App[None]):
         if command:
             self._run_slash(command.name, command.argument)
             return
+        if self.session.agent == "tutor":
+            course_topic = course_topic_from_request(submitted)
+            if course_topic:
+                asyncio.create_task(self._generate_course_from_topic(course_topic))
+                return
         if submitted.startswith("!"):
             if self.session.agent != "build":
                 self.notify(
@@ -1259,6 +1270,7 @@ class FangerApp(App[None]):
             course_id=self.session.course_id if self.session.agent == "tutor" else None,
             lesson_id=self.session.lesson_id if self.session.agent == "tutor" else None,
         )
+        self.agent_session_ids[(str(target), self.session.agent)] = self.session.id
         if self.session.agent == "tutor" and self.session.course_id and self.session.lesson_id:
             self.learning.start_tutor_session(
                 self.session.id,
@@ -1413,7 +1425,8 @@ class FangerApp(App[None]):
         existing_profile = self.config.providers.get(name)
         api_key_env = existing_profile.api_key_env if existing_profile else (
             "OPENAI_API_KEY" if preset == "openai" else
-            "FREEMODEL_API_KEY" if preset == "freemodel" else ""
+            "FREEMODEL_API_KEY" if preset == "freemodel" else
+            "TOKENHARBOR_API_KEY" if preset == "tokenharbor" else ""
         )
         profile = ProviderProfile(
             base_url=base_url,
@@ -1565,6 +1578,7 @@ class FangerApp(App[None]):
             names = list(AGENTS)
             name = names[(names.index(self.session.agent) + 1) % len(names)]
         if name == self.session.agent:
+            self.agent_session_ids[(str(self.project_root), name)] = self.session.id
             self.config.ui.default_agent = name
             self._save_config()
             self._refresh_ui()
@@ -1572,11 +1586,27 @@ class FangerApp(App[None]):
         if self.run_task is not None and not self.run_task.done():
             self.notify("Wait for the current response to finish before switching agents", severity="warning")
             return
+        self.agent_session_ids[(str(self.project_root), self.session.agent)] = self.session.id
         available = self.sessions.all(str(self.project_root))
+        target_session_id = self.agent_session_ids.get((str(self.project_root), name))
         existing = next(
-            (session for session in available if session.agent == name and session.id != self.session.id),
+            (
+                session
+                for session in available
+                if session.agent == name
+                and session.id == target_session_id
+            ),
             None,
         )
+        if existing is None:
+            existing = next(
+                (
+                    session
+                    for session in available
+                    if session.agent == name and session.id != self.session.id
+                ),
+                None,
+            )
         if existing is not None:
             self.session = existing
         else:
@@ -1588,6 +1618,7 @@ class FangerApp(App[None]):
                 course_id=self.session.course_id if name == "tutor" else None,
                 lesson_id=self.session.lesson_id if name == "tutor" else None,
             )
+        self.agent_session_ids[(str(self.project_root), name)] = self.session.id
         self.mode = self.session.mode
         self.config.ui.default_agent = self.session.agent
         self._save_config()
@@ -1599,11 +1630,24 @@ class FangerApp(App[None]):
             )
         self.sessions.save(self.session)
         self._apply_responsive_layout()
-        asyncio.create_task(self._restore_session_view())
+        asyncio.create_task(self._restore_session_view(self.session.id))
         self._refresh_ui()
 
     def _course_command(self, argument: str) -> None:
         command, _, payload = argument.partition(" ")
+        if command.strip().lower() == "build":
+            topic = payload.strip()
+            if topic:
+                asyncio.create_task(self._generate_course_from_topic(topic))
+            else:
+                self.notify("/course build <topic>", severity="warning")
+            return
+        if command.strip().lower() == "workspace":
+            if self.session.course_id:
+                self._open_learning_workspace(self.session.course_id)
+            else:
+                self._choose_course()
+            return
         if command.strip().lower() == "new":
             if payload.strip():
                 self._create_course(payload.strip())
@@ -1640,6 +1684,80 @@ class FangerApp(App[None]):
             return
         self._choose_course()
 
+    async def _generate_course_from_topic(self, topic: str) -> None:
+        if self.session.agent != "tutor":
+            self.notify("Switch to the Tutor agent to create a learning course.", severity="warning")
+            return
+        if not self._provider_configured():
+            self.notify("Configure and connect an AI provider before generating a course.", severity="warning")
+            return
+        self.notify(f"Designing a short course about {topic}…", markup=False)
+        try:
+            worker = self.run_worker(
+                generate_course(
+                    self.config.provider.base_url,
+                    self._provider_api_key(),
+                    self.session.model,
+                    topic,
+                    self.language,
+                    "beginner",
+                    self.config.provider.timeout,
+                ),
+                name="generate-learning-course",
+                group="learning",
+                exit_on_error=False,
+            )
+            draft = await worker.wait()
+            course = self.learning.create_course_curriculum(draft)
+            lessons = self.learning.lessons(course.id)
+            if not lessons:
+                raise RuntimeError("Generated course was saved without any lessons")
+        except WorkerFailed as error:
+            detail = redact_secrets(str(error.error), [self._provider_api_key()])
+            self.notify(f"Could not generate course: {detail}", severity="error", markup=False)
+            return
+        except (httpx.HTTPError, KeyError, RuntimeError, ValueError, sqlite3.Error) as error:
+            detail = redact_secrets(str(error), [self._provider_api_key()])
+            self.notify(f"Could not generate course: {detail}", severity="error", markup=False)
+            return
+        self._select_lesson(lessons[0].id)
+        self._open_learning_workspace(course.id, selected_lesson_id=lessons[0].id)
+        self.notify(f"Created {course.title} with {len(lessons)} lessons.", markup=False)
+
+    def _open_learning_workspace(
+        self,
+        course_id: str,
+        *,
+        selected_lesson_id: str | None = None,
+    ) -> None:
+        try:
+            course = self.learning.get_course(course_id)
+            lessons = self.learning.lessons(course_id)
+        except (KeyError, sqlite3.Error) as error:
+            self.notify(f"Unable to open course: {error}", severity="error")
+            return
+        if not lessons:
+            self.notify("This course has no lessons yet.", severity="warning")
+            return
+        selected = selected_lesson_id or (
+            self.session.lesson_id
+            if self.session.course_id == course_id
+            else None
+        )
+        self.push_screen(
+            LearningWorkspace(
+                course,
+                lessons,
+                selected,
+                on_lesson_selected=self._select_lesson,
+                on_quiz=self._quiz_for_lesson,
+            )
+        )
+
+    def _quiz_for_lesson(self, lesson_id: str) -> None:
+        self._select_lesson(lesson_id)
+        self._quiz_command("")
+
     def _create_course(self, title: str) -> None:
         try:
             course = self.learning.create_course(
@@ -1661,8 +1779,9 @@ class FangerApp(App[None]):
         self.session.course_id = course.id
         self.session.lesson_id = None
         self.session.agent = "tutor"
+        self.agent_session_ids[(str(self.project_root), "tutor")] = self.session.id
         self.sessions.save(self.session)
-        asyncio.create_task(self._restore_session_view())
+        asyncio.create_task(self._restore_session_view(self.session.id))
         self._refresh_ui()
         self.notify(t("tutor.course.created", self.language, title=course.title))
 
@@ -1716,6 +1835,7 @@ class FangerApp(App[None]):
         self.session.course_id = course_id
         self.session.lesson_id = None
         self.session.agent = "tutor"
+        self.agent_session_ids[(str(self.project_root), "tutor")] = self.session.id
         self.sessions.save(self.session)
         self._refresh_ui()
         self.notify(t("tutor.lesson.select_hint", self.language))
@@ -1829,7 +1949,6 @@ class FangerApp(App[None]):
                     if session.agent == "tutor"
                     and session.course_id == lesson.course_id
                     and session.lesson_id == lesson.id
-                    and session.messages
                     and session.project_root == str(self.project_root)
                 ),
                 None,
@@ -1857,8 +1976,9 @@ class FangerApp(App[None]):
         self.session.course_id = lesson.course_id
         self.session.lesson_id = lesson.id
         self.session.agent = "tutor"
+        self.agent_session_ids[(str(self.project_root), "tutor")] = self.session.id
         self.sessions.save(self.session)
-        asyncio.create_task(self._restore_session_view())
+        asyncio.create_task(self._restore_session_view(self.session.id))
         self._refresh_ui()
 
     def _record_assessment(self, value: str) -> None:
@@ -1948,6 +2068,10 @@ class FangerApp(App[None]):
             return
         try:
             result = self.learning.grade_quiz(self.session.id, answer)
+            progress = self.learning.record_assessment(
+                lesson_id,
+                1.0 if result.correct else 0.0,
+            )
         except (ValueError, KeyError, RuntimeError, sqlite3.Error) as error:
             self.notify(f"Unable to grade micro-quiz: {error}", severity="error")
             return
@@ -1956,7 +2080,15 @@ class FangerApp(App[None]):
             self.language,
             hint=result.hint,
         )
-        self.notify(message, severity="information" if result.correct else "warning")
+        status = (
+            "Lesson completed; the next course lesson is ready."
+            if progress.status == "completed"
+            else f"Review recommended; current mastery {progress.mastery_score:.0%}."
+        )
+        self.notify(
+            f"{message} {status}",
+            severity="information" if result.correct else "warning",
+        )
 
     def _advance_stage(self, value: str) -> None:
         if not self.session.lesson_id:
@@ -2379,9 +2511,10 @@ class FangerApp(App[None]):
             asyncio.create_task(self._restore_session_in_workspace(session, root))
             return
         self.session = session
+        self.agent_session_ids[(str(self.project_root), session.agent)] = session.id
         self.mode = session.mode
         self.sessions.save(session)
-        asyncio.create_task(self._restore_session_view())
+        asyncio.create_task(self._restore_session_view(session.id))
         self._refresh_ui()
 
     async def _restore_session_in_workspace(self, session: Session, root: Path) -> None:
@@ -2395,6 +2528,7 @@ class FangerApp(App[None]):
         self.edit_history = EditHistory()
         self.approved_session_edits.clear()
         self.session = session
+        self.agent_session_ids[(str(root), session.agent)] = session.id
         self.mode = session.mode
         self.history_store = PromptHistoryStore(project_history_path(root))
         try:
@@ -2405,16 +2539,25 @@ class FangerApp(App[None]):
             self.history_load_error = str(error)
         self.history_index = len(self.prompt_history)
         self.history_draft = None
-        await self._restore_session_view()
+        await self._restore_session_view(session.id)
         self._refresh_ui()
 
-    async def _restore_session_view(self) -> None:
+    async def _restore_session_view(self, session_id: str) -> None:
+        if self.session.id != session_id:
+            return
+        session_messages = tuple(self.session.messages)
         messages = self.query_one("#messages", VerticalScroll)
         await messages.remove_children()
-        for message in self.session.messages:
+        if self.session.id != session_id:
+            return
+        for message in session_messages:
             await messages.mount(MessageView(message, self.language, classes="message"))
-        has_messages = bool(self.session.messages)
-        self.query_one("#home").set_class(not has_messages, "hidden")
+            if self.session.id != session_id:
+                return
+        if self.session.id != session_id:
+            return
+        has_messages = bool(session_messages)
+        self.query_one("#home").set_class(has_messages, "hidden")
         self.query_one("#session-view").set_class(not has_messages, "hidden")
         if has_messages:
             self.query_one("#session-prompt", PromptInput).focus()

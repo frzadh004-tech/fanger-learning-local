@@ -47,7 +47,15 @@ class ProviderSetupScreen(ModalScreen[tuple[str, str, str, str, str, str] | None
                 id="provider-name",
             )
             yield Select(
-                [("OpenAI", "openai"), ("Freemodel", "freemodel"), ("Ollama", "ollama"), ("LM Studio", "lmstudio"), ("llama.cpp", "llamacpp")],
+                [
+                    ("OpenAI", "openai"),
+                    ("Freemodel", "freemodel"),
+                    ("Ollama", "ollama"),
+                    ("LM Studio", "lmstudio"),
+                    ("llama.cpp", "llamacpp"),
+                    ("TokenHarbor", "tokenharbor"),
+                    ("Custom", "custom"),
+                ],
                 value=self.initial_preset,
                 allow_blank=False,
                 id="provider-preset",
@@ -97,6 +105,7 @@ class ProviderSetupScreen(ModalScreen[tuple[str, str, str, str, str, str] | None
             "ollama": ("ollama", "http://127.0.0.1:11434/v1", ""),
             "lmstudio": ("lmstudio", "http://127.0.0.1:1234/v1", ""),
             "llamacpp": ("llamacpp", "http://127.0.0.1:8080/v1", ""),
+            "tokenharbor": ("tokenharbor", "https://tokenharbor.ai/v1", "TOKENHARBOR_API_KEY"),
         }
         if preset in preset_defaults:
             name, base_url, api_key_env = preset_defaults[preset]

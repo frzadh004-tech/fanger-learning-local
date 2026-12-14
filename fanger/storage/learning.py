@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import stat
 import unicodedata
@@ -14,7 +15,8 @@ from uuid import uuid4
 
 from fanger.paths import data_dir
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
+PACKAGE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z")
 TEACHING_STAGES = (
     "explanation",
     "example",
@@ -55,6 +57,35 @@ class Lesson:
     content: str
     position: int
     estimated_minutes: int = 20
+    code_example: str = ""
+    packages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class QuizDraft:
+    question: str
+    accepted_answers: tuple[str, ...]
+    hint: str = ""
+
+
+@dataclass(frozen=True)
+class LessonDraft:
+    title: str
+    objectives: tuple[str, ...]
+    content: str
+    estimated_minutes: int
+    code_example: str
+    quiz: QuizDraft
+    packages: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CourseDraft:
+    title: str
+    description: str
+    language: str
+    difficulty: str
+    lessons: tuple[LessonDraft, ...]
 
 
 @dataclass(frozen=True)
@@ -263,6 +294,166 @@ class LearningStore:
                 if self.connection.in_transaction:
                     self.connection.rollback()
                 raise
+            version = 3
+        if version == 3:
+            try:
+                self.connection.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE lessons ADD COLUMN code_example TEXT NOT NULL DEFAULT '';
+                    PRAGMA user_version = 4;
+                    COMMIT;
+                    """
+                )
+            except sqlite3.Error:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
+            version = 4
+        if version == 4:
+            try:
+                self.connection.executescript(
+                    """
+                    BEGIN IMMEDIATE;
+                    ALTER TABLE lessons ADD COLUMN packages_json TEXT NOT NULL
+                        DEFAULT '[]' CHECK (json_valid(packages_json));
+                    PRAGMA user_version = 5;
+                    COMMIT;
+                    """
+                )
+            except sqlite3.Error:
+                if self.connection.in_transaction:
+                    self.connection.rollback()
+                raise
+
+    def create_course_curriculum(self, draft: CourseDraft) -> Course:
+        """Validate and atomically save a generated course, lessons and quizzes."""
+        title = _required(draft.title, "Course title")
+        description = draft.description.strip()
+        language = _required(draft.language, "Course language")
+        if (
+            "\x00" in title
+            or "\x00" in description
+            or "\x00" in language
+            or len(title) > 200
+            or len(description) > 2_000
+        ):
+            raise ValueError("Course title or description exceeds its size limit")
+        if draft.difficulty not in DIFFICULTIES:
+            raise ValueError(f"Unknown course difficulty: {draft.difficulty}")
+        if not 4 <= len(draft.lessons) <= 12:
+            raise ValueError("Generated course must contain between 4 and 12 lessons")
+        normalized_titles: set[str] = set()
+        for lesson in draft.lessons:
+            lesson_title = _required(lesson.title, "Lesson title")
+            normalized = _normalize_answer(lesson_title)
+            if len(lesson_title) > 200 or normalized in normalized_titles:
+                raise ValueError("Lesson titles must be unique and at most 200 characters")
+            normalized_titles.add(normalized)
+            if not 2 <= len(lesson.objectives) <= 5:
+                raise ValueError("Each lesson must contain 2 to 5 objectives")
+            for objective in lesson.objectives:
+                clean_objective = _required(objective, "Lesson objective")
+                if "\x00" in clean_objective or len(clean_objective) > 300:
+                    raise ValueError("Lesson objective exceeds the 300 character limit")
+            if not isinstance(lesson.content, str) or "\x00" in lesson.content:
+                raise ValueError("Lesson content must be valid text")
+            if len(lesson.content.encode("utf-8")) > 15_000 or not lesson.content.strip():
+                raise ValueError("Lesson content must be non-empty and at most 15 KB")
+            _validate_minutes(lesson.estimated_minutes, "Estimated lesson time")
+            if not 5 <= lesson.estimated_minutes <= 15:
+                raise ValueError("Generated lessons must take 5 to 15 minutes")
+            if not isinstance(lesson.code_example, str) or "\x00" in lesson.code_example:
+                raise ValueError("Code example must be valid text")
+            if len(lesson.code_example.encode("utf-8")) > 10_000:
+                raise ValueError("Code example exceeds the 10 KB limit")
+            if (
+                not isinstance(lesson.packages, (tuple, list))
+                or len(lesson.packages) > 5
+                or any(
+                    not isinstance(package, str) or not PACKAGE_NAME.fullmatch(package)
+                    for package in lesson.packages
+                )
+            ):
+                raise ValueError("Lessons may specify up to 5 valid Python package names")
+            question = _required(lesson.quiz.question, "Quiz question")
+            if "\x00" in question or len(question) > 5_000:
+                raise ValueError("Quiz question exceeds the 5 KB limit")
+            if (
+                not isinstance(lesson.quiz.accepted_answers, (tuple, list))
+                or not 1 <= len(lesson.quiz.accepted_answers) <= 10
+            ):
+                raise ValueError("Every lesson quiz needs an accepted answer")
+            answers = tuple(
+                _required(answer, "Quiz answer")
+                for answer in lesson.quiz.accepted_answers
+            )
+            if any("\x00" in answer or len(answer) > 300 for answer in answers):
+                raise ValueError("Quiz answer exceeds the 300 character limit")
+            if not isinstance(lesson.quiz.hint, str):
+                raise ValueError("Quiz hint must be text")
+            if "\x00" in lesson.quiz.hint or len(lesson.quiz.hint) > 1_000:
+                raise ValueError("Quiz hint exceeds the 1 KB limit")
+        course = Course(
+            uuid4().hex,
+            title,
+            description,
+            language,
+            draft.difficulty,
+            _now(),
+        )
+        with self.connection:
+            self.connection.execute(
+                "INSERT INTO courses VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    course.id,
+                    course.title,
+                    course.description,
+                    course.language,
+                    course.difficulty,
+                    course.created_at,
+                ),
+            )
+            for position, lesson in enumerate(draft.lessons):
+                lesson_id = uuid4().hex
+                self.connection.execute(
+                    """INSERT INTO lessons
+                       (id, course_id, title, objectives_json, content, position,
+                        created_at, estimated_minutes, code_example, packages_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        lesson_id,
+                        course.id,
+                        lesson.title.strip(),
+                        json.dumps(lesson.objectives, ensure_ascii=False),
+                        lesson.content.strip(),
+                        position,
+                        course.created_at,
+                        lesson.estimated_minutes,
+                        lesson.code_example,
+                        json.dumps(lesson.packages),
+                    ),
+                )
+                self.connection.execute(
+                    """INSERT INTO lesson_quizzes
+                       (lesson_id, question, accepted_answers_json, hint)
+                       VALUES (?, ?, ?, ?)""",
+                    (
+                        lesson_id,
+                        lesson.quiz.question.strip(),
+                        json.dumps(
+                            tuple(
+                                dict.fromkeys(
+                                    _normalize_answer(answer)
+                                    for answer in lesson.quiz.accepted_answers
+                                )
+                            ),
+                            ensure_ascii=False,
+                        ),
+                        lesson.quiz.hint.strip(),
+                    ),
+                )
+        return course
 
     def create_course(
         self,
@@ -463,7 +654,8 @@ class LearningStore:
 
     def lessons(self, course_id: str) -> list[Lesson]:
         rows = self.connection.execute(
-            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes "
+            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes, "
+            "code_example, packages_json "
             "FROM lessons WHERE course_id = ? ORDER BY position, id",
             (course_id,),
         ).fetchall()
@@ -476,13 +668,16 @@ class LearningStore:
                 row["content"],
                 row["position"],
                 row["estimated_minutes"],
+                row["code_example"],
+                tuple(json.loads(row["packages_json"])),
             )
             for row in rows
         ]
 
     def get_lesson(self, lesson_id: str) -> Lesson:
         row = self.connection.execute(
-            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes "
+            "SELECT id, course_id, title, objectives_json, content, position, estimated_minutes, "
+            "code_example, packages_json "
             "FROM lessons WHERE id = ?",
             (lesson_id,),
         ).fetchone()
@@ -496,6 +691,8 @@ class LearningStore:
             row["content"],
             row["position"],
             row["estimated_minutes"],
+            row["code_example"],
+            tuple(json.loads(row["packages_json"])),
         )
 
     def save_quiz(
@@ -840,6 +1037,8 @@ class LearningStore:
                         "content": lesson.content,
                         "position": lesson.position,
                         "estimated_minutes": lesson.estimated_minutes,
+                        "code_example": lesson.code_example,
+                        "packages": list(lesson.packages),
                         "progress": {
                             "status": progress.status,
                             "mastery_score": progress.mastery_score,
