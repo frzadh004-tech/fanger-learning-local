@@ -62,9 +62,7 @@ pub async fn send_chat_async(
         "{}/chat/completions",
         provider.base_url.trim_end_matches('/')
     ));
-    if provider.kind == super::providers::ProviderKind::Remote
-        && let Ok(key) = super::secrets::get_api_key(&provider.id)
-    {
+    if let Some(key) = super::providers::provider_api_key(provider)? {
         request = request.bearer_auth(key);
     }
     for (name, value) in &provider.custom_headers {
@@ -93,9 +91,7 @@ pub fn send_chat_blocking(
         "{}/chat/completions",
         provider.base_url.trim_end_matches('/')
     ));
-    if provider.kind == super::providers::ProviderKind::Remote
-        && let Ok(key) = super::secrets::get_api_key(&provider.id)
-    {
+    if let Some(key) = super::providers::provider_api_key(provider)? {
         request = request.bearer_auth(key);
     }
     for (name, value) in &provider.custom_headers {

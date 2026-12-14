@@ -21,6 +21,18 @@ pub fn get_api_key(provider_id: &str) -> Result<String, String> {
         .map_err(|e| format!("Could not read API key from system keyring: {e}"))
 }
 
+pub fn get_api_key_if_present(provider_id: &str) -> Result<Option<String>, String> {
+    let entry =
+        Entry::new(SERVICE, provider_id).map_err(|e| format!("Keyring unavailable: {e}"))?;
+    match entry.get_password() {
+        Ok(key) => Ok(Some(key)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!(
+            "Could not read API key from system keyring: {error}"
+        )),
+    }
+}
+
 pub fn delete_api_key(provider_id: &str) -> Result<(), String> {
     let entry =
         Entry::new(SERVICE, provider_id).map_err(|e| format!("Keyring unavailable: {e}"))?;

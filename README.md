@@ -109,6 +109,25 @@ original stores:
   API for a consistent online backup; copying only the main file while WAL is
   active may omit recent data.
 
+## AI provider profiles
+
+The Rust app supports multiple named OpenAI-compatible provider profiles. On
+the **AI & Models** screen, press `A` to add or `E` to edit a profile; enter
+any valid HTTP(S) API base URL, a display name, and (when needed) an API key.
+Press `Ctrl+M` in the editor to request `/models`; select a returned model with
+the arrow keys and Enter, or type a model ID manually for providers that do
+not expose model discovery. Saving stores each profile and its discovered
+model list, so endpoint, key and model remain associated with that profile.
+API keys are stored in the OS keyring, not in `providers.toml`. Re-enter a key
+to replace it; leave the masked field blank to keep the stored key. Use `D` on
+the provider list to activate a profile and switch between saved configurations.
+For local endpoints, the key is optional; if supplied, it is used.
+
+The separate Python coding assistant already supports named endpoint profiles,
+arbitrary compatible base URLs, model discovery/selection, and per-profile
+saved credentials. Its credentials use the protected local credentials file
+described below rather than the Rust app's OS keyring.
+
 ## Phase 2.3 Persistent academic catalog
 
 The Academies screen reads its catalog exclusively through SQLite repositories.
@@ -145,6 +164,32 @@ activity, and full-text catalog search. The reader, progress/resume flow,
 notes, bookmarks, reviews, assessment attempts, search, and persisted
 dashboard summaries use typed repositories. Labs are not implemented and do
 not execute code or commands.
+
+## Academic outcomes and generation recovery
+
+Schema v6 adds cognitive levels (remember, understand, apply, analyze,
+evaluate, create) and measurable success criteria to learning outcomes.
+Existing outcome rows retain their descriptions and receive the safe
+`understand` cognitive-level default; their success criteria remain empty until
+they are explicitly authored. New outcomes require non-empty success criteria.
+
+Schema v7 adds persistent generation jobs and stage/item checkpoints. Lesson
+content generation now records its request before contacting the existing AI
+provider, saves a completed model response as a checkpoint, validates it, and
+atomically commits draft sections, checkpoint persistence, actual saved-item
+progress, and job completion. A failed, cancelled, or interrupted response
+does not replace accepted lesson sections. On startup, an interrupted running
+job is moved to paused; opening that lesson and pressing `G` resumes from its
+saved response when available, or retries the saved request. `Shift+R` starts
+a new supplementary generation. The lesson reader reports resumable status,
+stage, persisted item counts, and the most recent error.
+
+This recovery workflow currently covers lesson-content jobs only. Course-plan
+generation and blueprint approval are still session-based; progressive
+generation of all course lessons, automatic exponential-backoff retries,
+source-grounded validation, RAG, and sandboxed practice execution are not yet
+implemented. Generation checkpoints preserve completed AI responses, but do
+not claim academic correctness.
 
 Run the isolated database and application tests with:
 

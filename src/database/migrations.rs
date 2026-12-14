@@ -1,7 +1,7 @@
 use super::DatabaseError;
 use rusqlite::Connection;
 
-pub(super) const CURRENT_VERSION: u32 = 5;
+pub(super) const CURRENT_VERSION: u32 = 7;
 
 pub(super) const INITIAL_SCHEMA: &str = r#"
 CREATE TABLE academies (
@@ -456,7 +456,7 @@ CREATE INDEX idx_assessment_evaluations_attempt
     ON assessment_evaluations(submission_id, evaluated_at);
 "#;
 
-const UNIVERSAL_LEARNING_SCHEMA: &str = r#"
+pub(super) const UNIVERSAL_LEARNING_SCHEMA: &str = r#"
 ALTER TABLE courses ADD COLUMN subject_domain TEXT NOT NULL DEFAULT 'general'
     CHECK (subject_domain IN
         ('general', 'programming', 'mathematics', 'language', 'science',
@@ -520,6 +520,66 @@ BEGIN
 END;
 "#;
 
+const OUTCOME_MASTERY_SCHEMA: &str = r#"
+ALTER TABLE course_learning_outcomes ADD COLUMN cognitive_level TEXT NOT NULL
+    DEFAULT 'understand'
+    CHECK (cognitive_level IN ('remember', 'understand', 'apply', 'analyze', 'evaluate', 'create'));
+ALTER TABLE course_learning_outcomes ADD COLUMN success_criteria TEXT NOT NULL DEFAULT ''
+    CHECK (length(success_criteria) <= 1000);
+"#;
+
+const GENERATION_JOB_SCHEMA: &str = r#"
+CREATE TABLE generation_jobs (
+    id              TEXT PRIMARY KEY NOT NULL CHECK (length(trim(id)) > 0),
+    course_id       TEXT REFERENCES courses(id) ON DELETE SET NULL,
+    lesson_id       TEXT REFERENCES lessons(id) ON DELETE SET NULL,
+    job_type        TEXT NOT NULL CHECK (job_type IN ('course_blueprint', 'lesson_content')),
+    current_stage   TEXT NOT NULL CHECK (current_stage IN
+                    ('subject_analysis', 'academic_level_detection', 'prerequisite_mapping',
+                     'course_blueprint', 'blueprint_validation', 'learning_outcome_mapping',
+                     'lesson_planning', 'lesson_content_generation', 'lesson_validation',
+                     'finalization')),
+    status          TEXT NOT NULL CHECK (status IN
+                    ('queued', 'running', 'paused', 'retrying', 'failed', 'completed', 'cancelled')),
+    progress        INTEGER NOT NULL DEFAULT 0 CHECK (progress >= 0),
+    total_items     INTEGER NOT NULL DEFAULT 0 CHECK (total_items >= 0),
+    current_item    TEXT NOT NULL DEFAULT '',
+    request_json    TEXT NOT NULL CHECK (json_valid(request_json) AND length(request_json) <= 65536),
+    last_error      TEXT CHECK (last_error IS NULL OR length(last_error) <= 4000),
+    retry_count     INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+    cancel_requested INTEGER NOT NULL DEFAULT 0 CHECK (cancel_requested IN (0, 1)),
+    created_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at      TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    completed_at    TEXT,
+    CHECK (total_items = 0 OR progress <= total_items)
+);
+
+CREATE INDEX idx_generation_jobs_status_updated
+    ON generation_jobs(status, updated_at DESC);
+CREATE INDEX idx_generation_jobs_lesson_updated
+    ON generation_jobs(lesson_id, updated_at DESC);
+CREATE UNIQUE INDEX idx_generation_jobs_single_active
+    ON generation_jobs((1))
+    WHERE status IN ('queued', 'running', 'retrying');
+
+CREATE TABLE generation_checkpoints (
+    job_id       TEXT NOT NULL REFERENCES generation_jobs(id) ON DELETE CASCADE,
+    stage        TEXT NOT NULL CHECK (stage IN
+                 ('subject_analysis', 'academic_level_detection', 'prerequisite_mapping',
+                  'course_blueprint', 'blueprint_validation', 'learning_outcome_mapping',
+                  'lesson_planning', 'lesson_content_generation', 'lesson_validation',
+                  'finalization')),
+    item_key     TEXT NOT NULL CHECK (length(trim(item_key)) > 0),
+    payload_json TEXT NOT NULL CHECK (json_valid(payload_json) AND length(payload_json) <= 262144),
+    persisted    INTEGER NOT NULL DEFAULT 0 CHECK (persisted IN (0, 1)),
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (job_id, stage, item_key)
+);
+
+CREATE INDEX idx_generation_checkpoints_job_stage
+    ON generation_checkpoints(job_id, stage, created_at);
+"#;
+
 pub(super) fn migrate(
     connection: &mut Connection,
     current_version: u32,
@@ -557,6 +617,20 @@ pub(super) fn migrate(
             connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         transaction.execute_batch(UNIVERSAL_LEARNING_SCHEMA)?;
         transaction.pragma_update(None, "user_version", 5)?;
+        transaction.commit()?;
+    }
+    if current_version < 6 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(OUTCOME_MASTERY_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 6)?;
+        transaction.commit()?;
+    }
+    if current_version < 7 {
+        let transaction =
+            connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        transaction.execute_batch(GENERATION_JOB_SCHEMA)?;
+        transaction.pragma_update(None, "user_version", 7)?;
         transaction.commit()?;
     }
     Ok(())

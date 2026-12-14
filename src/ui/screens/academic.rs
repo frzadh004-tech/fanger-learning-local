@@ -186,9 +186,34 @@ pub fn render_reader(
         lines.push(Line::from(""));
         lines.push(Line::from(format!("Progress: {:?}", progress.status)));
     }
+    match database.generation_jobs().latest_for_lesson(lesson_id) {
+        Ok(Some(job)) if job.status.can_resume() => {
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "Generation: {:?} · stage {:?} · {}/{} persisted items",
+                    job.status, job.stage, job.progress, job.total_items
+                ),
+                theme::accent(),
+            )));
+            if let Some(error) = job.last_error {
+                lines.push(Line::from(Span::styled(
+                    format!("Last error: {error}"),
+                    theme::muted(),
+                )));
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            lines.push(Line::from(Span::styled(
+                format!("Generation job status unavailable: {error}"),
+                theme::muted(),
+            )));
+        }
+    }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑/↓ Section  PgUp/PgDn Scroll  Enter Accept draft  g Generate lesson  Shift+R Regenerate  X Delete  T Tutor",
+        "↑/↓ Section  PgUp/PgDn Scroll  Enter Accept draft  g Generate/resume  Shift+R New draft  X Delete  T Tutor",
         theme::accent(),
     )));
     lines.push(Line::from(Span::styled(

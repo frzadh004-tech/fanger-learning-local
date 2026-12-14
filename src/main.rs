@@ -2,6 +2,7 @@ mod academies;
 mod ai;
 mod app;
 pub mod database;
+pub mod generation;
 mod help;
 mod interaction;
 pub mod learning;

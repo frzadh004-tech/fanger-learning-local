@@ -65,6 +65,8 @@ mod tests {
                 .unwrap()
         );
         assert!(database.table_exists("lesson_learning_outcomes").unwrap());
+        assert!(database.table_exists("generation_jobs").unwrap());
+        assert!(database.table_exists("generation_checkpoints").unwrap());
     }
 
     #[test]
@@ -119,10 +121,26 @@ mod tests {
                 .execute_batch(migrations::LEARNING_SESSION_SCHEMA)
                 .unwrap();
             connection.pragma_update(None, "user_version", 4).unwrap();
+            connection
+                .execute_batch(migrations::UNIVERSAL_LEARNING_SCHEMA)
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO course_learning_outcomes
+                     (id, course_id, outcome_key, title, description, position)
+                     VALUES ('legacy-o', 'c', 'legacy', 'Legacy outcome',
+                             'Existing v5 outcome', 0)",
+                    [],
+                )
+                .unwrap();
+            connection.pragma_update(None, "user_version", 5).unwrap();
         }
 
         let database = Database::open(&temporary.path).unwrap();
-        assert_eq!(database.schema_version().unwrap(), 5);
+        assert_eq!(
+            database.schema_version().unwrap(),
+            migrations::CURRENT_VERSION
+        );
         assert_eq!(
             database.lessons().get("l").unwrap().unwrap().content,
             "Preserve this lesson"
@@ -135,6 +153,16 @@ mod tests {
                 academic_level: crate::learning::AcademicLevel::Beginner,
             })
         );
+        let legacy_outcome = database
+            .learning_outcomes()
+            .get("legacy-o")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            legacy_outcome.cognitive_level,
+            crate::learning::CognitiveLevel::Understand
+        );
+        assert!(legacy_outcome.success_criteria.is_empty());
 
         let outcomes = database.learning_outcomes();
         outcomes
@@ -145,31 +173,273 @@ mod tests {
             )
             .unwrap();
         outcomes
-            .create(&repositories::LearningOutcome::new(
-                "o1",
-                "c",
-                "basics",
-                "Understand basics",
-                "Explain the foundations.",
-                0,
-            ))
+            .create(
+                &repositories::LearningOutcome::new(
+                    "o1",
+                    "c",
+                    "basics",
+                    "Understand basics",
+                    "Explain the foundations.",
+                    1,
+                )
+                .with_assessment(
+                    crate::learning::CognitiveLevel::Understand,
+                    "Given a definition, accurately explain the key concept.",
+                ),
+            )
             .unwrap();
         outcomes
-            .create(&repositories::LearningOutcome::new(
-                "o2",
-                "c",
-                "apply",
-                "Apply concepts",
-                "Use the foundations in practice.",
-                1,
-            ))
+            .create(
+                &repositories::LearningOutcome::new(
+                    "o2",
+                    "c",
+                    "apply",
+                    "Apply concepts",
+                    "Use the foundations in practice.",
+                    2,
+                )
+                .with_assessment(
+                    crate::learning::CognitiveLevel::Apply,
+                    "Solve a new practice problem using the concept.",
+                ),
+            )
             .unwrap();
         outcomes.add_prerequisite("o2", "o1").unwrap();
         assert!(outcomes.add_prerequisite("o1", "o2").is_err());
+        assert!(outcomes.add_prerequisite("o1", "missing").is_err());
         outcomes.assign_to_lesson("l", "o1", 0).unwrap();
-        assert_eq!(outcomes.list_for_course("c").unwrap().len(), 2);
+        let other_course = repositories::Course::new("other-c", "a", "Other Course");
+        database.courses().create(&other_course).unwrap();
+        database
+            .modules()
+            .create(&repositories::LearningModule::new(
+                "other-m",
+                "other-c",
+                "Other Module",
+            ))
+            .unwrap();
+        database
+            .chapters()
+            .create(&repositories::Chapter::new(
+                "other-ch",
+                "other-m",
+                "Other Chapter",
+            ))
+            .unwrap();
+        database
+            .lessons()
+            .create(&repositories::Lesson::new(
+                "other-l",
+                "other-ch",
+                "Other Lesson",
+            ))
+            .unwrap();
+        outcomes
+            .create(
+                &repositories::LearningOutcome::new(
+                    "other-o",
+                    "other-c",
+                    "other",
+                    "Other outcome",
+                    "Describe another concept.",
+                    0,
+                )
+                .with_assessment(
+                    crate::learning::CognitiveLevel::Remember,
+                    "Recall the other concept in a check.",
+                ),
+            )
+            .unwrap();
+        assert!(outcomes.add_prerequisite("o1", "other-o").is_err());
+        assert!(outcomes.assign_to_lesson("other-l", "o1", 0).is_err());
+        assert!(
+            outcomes
+                .create(
+                    &repositories::LearningOutcome::new(
+                        "invalid-o",
+                        "c",
+                        "invalid",
+                        "Invalid outcome",
+                        "Description",
+                        2,
+                    )
+                    .with_assessment(crate::learning::CognitiveLevel::Understand, " ")
+                )
+                .is_err()
+        );
+        assert_eq!(outcomes.list_for_course("c").unwrap().len(), 3);
         assert_eq!(outcomes.prerequisites("o2").unwrap()[0].id, "o1");
         assert_eq!(outcomes.list_for_lesson("l").unwrap()[0].id, "o1");
+        let persisted = outcomes.get("o2").unwrap().unwrap();
+        assert_eq!(
+            persisted.cognitive_level,
+            crate::learning::CognitiveLevel::Apply
+        );
+        assert_eq!(
+            persisted.success_criteria,
+            "Solve a new practice problem using the concept."
+        );
+    }
+
+    #[test]
+    fn generation_jobs_persist_checkpoints_and_recover_with_idempotent_lifecycle() {
+        let temporary = TemporaryDatabase::new();
+        let mut database = Database::open(&temporary.path).unwrap();
+        database
+            .transaction(|repositories| {
+                repositories
+                    .academies()
+                    .create(&repositories::Academy::new(
+                        "job-a",
+                        "JOB",
+                        "Job Academy",
+                        "",
+                    ))?;
+                repositories.courses().create(&repositories::Course::new(
+                    "job-c",
+                    "job-a",
+                    "Job Course",
+                ))?;
+                repositories
+                    .modules()
+                    .create(&repositories::LearningModule::new(
+                        "job-m",
+                        "job-c",
+                        "Job Module",
+                    ))?;
+                repositories.chapters().create(&repositories::Chapter::new(
+                    "job-ch",
+                    "job-m",
+                    "Job Chapter",
+                ))?;
+                repositories.lessons().create(&repositories::Lesson::new(
+                    "job-l",
+                    "job-ch",
+                    "Job Lesson",
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+
+        let jobs = database.generation_jobs();
+        let request = r#"{"lesson_id":"job-l","prompt":"Generate lesson"}"#;
+        jobs.create_lesson_content("job-1", "job-l", request)
+            .unwrap();
+        assert!(jobs.start("job-1").unwrap());
+        assert!(
+            jobs.create_lesson_content("job-concurrent", "job-l", request)
+                .is_err()
+        );
+        assert!(
+            jobs.set_progress(
+                "job-1",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                0,
+                0,
+                "Generating lesson sections",
+            )
+            .unwrap()
+        );
+        assert!(
+            jobs.set_progress(
+                "job-1",
+                crate::generation::GenerationStage::LessonValidation,
+                2,
+                1,
+                "Invalid progress",
+            )
+            .is_err()
+        );
+        let checkpoint = jobs
+            .checkpoint(
+                "job-1",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+                r#"{"response":"saved output"}"#,
+            )
+            .unwrap();
+        assert!(!checkpoint.persisted);
+        assert!(
+            jobs.checkpoint(
+                "job-1",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+                r#"{"response":"different output"}"#,
+            )
+            .is_err()
+        );
+        assert!(!jobs.complete("job-1").unwrap());
+        assert!(
+            jobs.mark_checkpoint_persisted(
+                "job-1",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+            )
+            .unwrap()
+        );
+        assert_eq!(jobs.recover_interrupted().unwrap(), 1);
+        assert_eq!(
+            jobs.get("job-1").unwrap().unwrap().status,
+            crate::generation::GenerationJobStatus::Paused
+        );
+        assert_eq!(
+            jobs.latest_for_lesson("job-l").unwrap().unwrap().status,
+            crate::generation::GenerationJobStatus::Paused
+        );
+        assert_eq!(
+            jobs.get_checkpoint(
+                "job-1",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+            )
+            .unwrap()
+            .unwrap()
+            .payload_json,
+            r#"{"response":"saved output"}"#
+        );
+        assert!(jobs.start("job-1").unwrap());
+        assert!(jobs.fail("job-1", "Temporary provider failure").unwrap());
+        assert!(jobs.retry("job-1").unwrap());
+        assert_eq!(jobs.get("job-1").unwrap().unwrap().retry_count, 1);
+        assert!(jobs.start("job-1").unwrap());
+        assert!(
+            jobs.set_progress(
+                "job-1",
+                crate::generation::GenerationStage::LessonValidation,
+                1,
+                1,
+                "Saved one validated draft",
+            )
+            .unwrap()
+        );
+        assert!(jobs.complete("job-1").unwrap());
+        assert_eq!(
+            jobs.get("job-1").unwrap().unwrap().status,
+            crate::generation::GenerationJobStatus::Completed
+        );
+
+        jobs.create_lesson_content("job-2", "job-l", request)
+            .unwrap();
+        assert!(jobs.start("job-2").unwrap());
+        assert!(jobs.request_cancel("job-2").unwrap());
+        assert!(jobs.cancel("job-2").unwrap());
+        assert_eq!(
+            jobs.get("job-2").unwrap().unwrap().status,
+            crate::generation::GenerationJobStatus::Cancelled
+        );
+        jobs.create_lesson_content("job-3", "job-l", request)
+            .unwrap();
+        jobs.start("job-3").unwrap();
+        jobs.request_cancel("job-3").unwrap();
+        assert_eq!(jobs.recover_interrupted().unwrap(), 1);
+        assert_eq!(
+            jobs.get("job-3").unwrap().unwrap().status,
+            crate::generation::GenerationJobStatus::Cancelled
+        );
+        assert!(
+            jobs.create_lesson_content("job-invalid", "job-l", "not json")
+                .is_err()
+        );
     }
 
     #[test]

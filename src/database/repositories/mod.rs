@@ -4,6 +4,7 @@ mod bookmarks;
 mod chapters;
 mod courses;
 mod dashboard;
+mod generation_jobs;
 mod learning_outcomes;
 mod learning_progress;
 mod learning_sessions;
@@ -24,6 +25,7 @@ pub use bookmarks::{Bookmark, BookmarksRepository};
 pub use chapters::{Chapter, ChaptersRepository};
 pub use courses::{Course, CoursesRepository};
 pub use dashboard::{ActiveCourse, DashboardRepository, DashboardSummary, RecentLesson};
+pub use generation_jobs::GenerationJobsRepository;
 pub use learning_outcomes::{CourseLearningProfile, LearningOutcome, LearningOutcomesRepository};
 pub use learning_progress::{LearningProgress, LearningProgressRepository, ProgressStatus};
 pub use learning_sessions::{
@@ -72,6 +74,10 @@ impl<'connection> Repositories<'connection> {
 
     pub fn learning_sessions(&self) -> LearningSessionsRepository<'_> {
         LearningSessionsRepository::new(self.connection)
+    }
+
+    pub fn generation_jobs(&self) -> GenerationJobsRepository<'_> {
+        GenerationJobsRepository::new(self.connection)
     }
 
     pub fn learning_outcomes(&self) -> LearningOutcomesRepository<'_> {

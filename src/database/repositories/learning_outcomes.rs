@@ -1,5 +1,5 @@
 use super::{DatabaseError, validate_position, validate_required};
-use crate::learning::{AcademicLevel, LearningDomain};
+use crate::learning::{AcademicLevel, CognitiveLevel, LearningDomain};
 use rusqlite::{Connection, OptionalExtension, params};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +16,8 @@ pub struct LearningOutcome {
     pub key: String,
     pub title: String,
     pub description: String,
+    pub cognitive_level: CognitiveLevel,
+    pub success_criteria: String,
     pub position: i64,
 }
 
@@ -34,8 +36,20 @@ impl LearningOutcome {
             key: key.into(),
             title: title.into(),
             description: description.into(),
+            cognitive_level: CognitiveLevel::Understand,
+            success_criteria: String::new(),
             position,
         }
+    }
+
+    pub fn with_assessment(
+        mut self,
+        cognitive_level: CognitiveLevel,
+        success_criteria: impl Into<String>,
+    ) -> Self {
+        self.cognitive_level = cognitive_level;
+        self.success_criteria = success_criteria.into();
+        self
     }
 
     fn validate(&self) -> Result<(), DatabaseError> {
@@ -44,6 +58,7 @@ impl LearningOutcome {
         validate_required(&self.key, "Learning outcome key")?;
         validate_required(&self.title, "Learning outcome title")?;
         validate_required(&self.description, "Learning outcome description")?;
+        validate_required(&self.success_criteria, "Learning outcome success criteria")?;
         if self.key.len() > 80
             || !self
                 .key
@@ -55,7 +70,10 @@ impl LearningOutcome {
                     .into(),
             ));
         }
-        if self.title.chars().count() > 200 || self.description.chars().count() > 1_000 {
+        if self.title.chars().count() > 200
+            || self.description.chars().count() > 1_000
+            || self.success_criteria.chars().count() > 1_000
+        {
             return Err(DatabaseError::InvalidData(
                 "Learning outcome title or description exceeds its size limit".into(),
             ));
@@ -118,15 +136,18 @@ impl<'connection> LearningOutcomesRepository<'connection> {
         outcome.validate()?;
         self.connection.execute(
             "INSERT INTO course_learning_outcomes
-             (id, course_id, outcome_key, title, description, position)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (id, course_id, outcome_key, title, description, position,
+              cognitive_level, success_criteria)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 outcome.id,
                 outcome.course_id,
                 outcome.key,
                 outcome.title,
                 outcome.description,
-                outcome.position
+                outcome.position,
+                outcome.cognitive_level.as_str(),
+                outcome.success_criteria
             ],
         )?;
         Ok(())
@@ -135,7 +156,8 @@ impl<'connection> LearningOutcomesRepository<'connection> {
     pub fn get(&self, id: &str) -> Result<Option<LearningOutcome>, DatabaseError> {
         self.connection
             .query_row(
-                "SELECT id, course_id, outcome_key, title, description, position
+                "SELECT id, course_id, outcome_key, title, description, position,
+                        cognitive_level, success_criteria
                  FROM course_learning_outcomes WHERE id = ?1",
                 [id],
                 row_to_outcome,
@@ -146,7 +168,8 @@ impl<'connection> LearningOutcomesRepository<'connection> {
 
     pub fn list_for_course(&self, course_id: &str) -> Result<Vec<LearningOutcome>, DatabaseError> {
         let mut statement = self.connection.prepare(
-            "SELECT id, course_id, outcome_key, title, description, position
+            "SELECT id, course_id, outcome_key, title, description, position,
+                    cognitive_level, success_criteria
              FROM course_learning_outcomes WHERE course_id = ?1
              ORDER BY position, id",
         )?;
@@ -157,7 +180,8 @@ impl<'connection> LearningOutcomesRepository<'connection> {
 
     pub fn prerequisites(&self, outcome_id: &str) -> Result<Vec<LearningOutcome>, DatabaseError> {
         let mut statement = self.connection.prepare(
-            "SELECT o.id, o.course_id, o.outcome_key, o.title, o.description, o.position
+            "SELECT o.id, o.course_id, o.outcome_key, o.title, o.description, o.position,
+                    o.cognitive_level, o.success_criteria
              FROM learning_outcome_prerequisites p
              JOIN course_learning_outcomes o ON o.id = p.prerequisite_id
              WHERE p.outcome_id = ?1 ORDER BY o.position, o.id",
@@ -240,7 +264,8 @@ impl<'connection> LearningOutcomesRepository<'connection> {
 
     pub fn list_for_lesson(&self, lesson_id: &str) -> Result<Vec<LearningOutcome>, DatabaseError> {
         let mut statement = self.connection.prepare(
-            "SELECT o.id, o.course_id, o.outcome_key, o.title, o.description, o.position
+            "SELECT o.id, o.course_id, o.outcome_key, o.title, o.description, o.position,
+                    o.cognitive_level, o.success_criteria
              FROM lesson_learning_outcomes lo
              JOIN course_learning_outcomes o ON o.id = lo.outcome_id
              WHERE lo.lesson_id = ?1 ORDER BY lo.position, o.id",
@@ -259,5 +284,13 @@ fn row_to_outcome(row: &rusqlite::Row<'_>) -> rusqlite::Result<LearningOutcome> 
         title: row.get(3)?,
         description: row.get(4)?,
         position: row.get(5)?,
+        cognitive_level: CognitiveLevel::parse(&row.get::<_, String>(6)?).ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                "Unknown cognitive level".into(),
+            )
+        })?,
+        success_criteria: row.get(7)?,
     })
 }

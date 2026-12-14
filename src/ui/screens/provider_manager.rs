@@ -63,7 +63,13 @@ pub fn render(
                 style,
             )),
             Line::from(Span::styled(
-                format!("{}  {}  {}", provider.model, provider.base_url, active),
+                format!(
+                    "{}  {}  {}  {} model(s)",
+                    provider.model,
+                    provider.base_url,
+                    active,
+                    provider.available_models.len()
+                ),
                 theme::muted(),
             )),
         ]));
@@ -88,7 +94,7 @@ pub fn render(
         .get(selected)
         .map(|p| {
             format!(
-                "{}\n{}\nModel: {}\nEndpoint: {}\nConnection test: {}\nLatency: {}\nTests saved: {}",
+                "{}\n{}\nModel: {}\nEndpoint: {}\nConnection test: {}\nLatency: {}\nSaved API key: {}\nModels discovered: {}",
                 p.name,
                 if p.enabled { "Enabled" } else { "Disabled" },
                 p.model,
@@ -97,22 +103,38 @@ pub fn render(
                 p.latency_ms
                     .map(|v| format!("{} ms", v))
                     .unwrap_or_else(|| "Not measured".into()),
-                p.test_history.len()
+                if p.api_key_stored { "Yes (keyring)" } else { "No" },
+                p.available_models.len()
             )
         })
         .unwrap_or_else(|| "Select or add a provider.".into());
+    let selected_provider = store.providers.get(selected);
+    let warning = selected_provider
+        .filter(|provider| crate::ai::providers::uses_unencrypted_remote_http(provider))
+        .map(|_| {
+            Line::from(Span::styled(
+                "Warning: HTTP does not encrypt API keys or traffic.",
+                Style::default().fg(theme::palette().warning),
+            ))
+        });
+    let mut detail_lines = vec![
+        Line::from(Span::styled(provider_info, theme::palette().text)),
+        Line::from(""),
+    ];
+    if let Some(warning) = warning {
+        detail_lines.push(warning);
+    }
+    detail_lines.extend([
+        Line::from(Span::styled(status, theme::accent())),
+        Line::from(""),
+        Line::from("A Add  E Edit  T Test connection"),
+        Line::from("Ctrl+M in editor lists/selects models"),
+        Line::from("D Activate  I Enable / disable"),
+        Line::from("B Duplicate  R Delete  S Save"),
+        Line::from("Esc Return"),
+    ]);
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(Span::styled(provider_info, theme::palette().text)),
-            Line::from(""),
-            Line::from(Span::styled(status, theme::accent())),
-            Line::from(""),
-            Line::from("A Add  E Edit  T Test connection"),
-            Line::from("D Activate  I Enable / disable"),
-            Line::from("B Duplicate  R Delete  S Save"),
-            Line::from("Esc Return"),
-        ])
-        .wrap(Wrap { trim: true }),
+        Paragraph::new(detail_lines).wrap(Wrap { trim: true }),
         detail_inner,
     );
     list_inner

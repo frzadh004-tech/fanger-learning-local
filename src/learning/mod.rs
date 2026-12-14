@@ -78,6 +78,43 @@ impl AcademicLevel {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum CognitiveLevel {
+    Remember,
+    #[default]
+    Understand,
+    Apply,
+    Analyze,
+    Evaluate,
+    Create,
+}
+
+impl CognitiveLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Remember => "remember",
+            Self::Understand => "understand",
+            Self::Apply => "apply",
+            Self::Analyze => "analyze",
+            Self::Evaluate => "evaluate",
+            Self::Create => "create",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "remember" => Some(Self::Remember),
+            "understand" => Some(Self::Understand),
+            "apply" => Some(Self::Apply),
+            "analyze" => Some(Self::Analyze),
+            "evaluate" => Some(Self::Evaluate),
+            "create" => Some(Self::Create),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum LessonBlockType {
@@ -116,6 +153,9 @@ pub struct LearningOutcomeDraft {
     pub title: String,
     pub description: String,
     #[serde(default)]
+    pub cognitive_level: CognitiveLevel,
+    pub success_criteria: String,
+    #[serde(default)]
     pub prerequisites: Vec<String>,
 }
 
@@ -139,6 +179,7 @@ impl CourseBlueprint {
             validate_key(&outcome.key)?;
             validate_text(&outcome.title, "Outcome title", 200)?;
             validate_text(&outcome.description, "Outcome description", 1_000)?;
+            validate_text(&outcome.success_criteria, "Outcome success criteria", 1_000)?;
             if !keys.insert(outcome.key.as_str()) {
                 return Err(format!("Duplicate learning outcome key: {}", outcome.key));
             }
@@ -376,12 +417,16 @@ mod tests {
                     key: "vectors".into(),
                     title: "Represent vectors".into(),
                     description: "Describe vectors using coordinates.".into(),
+                    cognitive_level: CognitiveLevel::Understand,
+                    success_criteria: "Given three coordinate pairs, identify each vector and explain its direction.".into(),
                     prerequisites: vec![],
                 },
                 LearningOutcomeDraft {
                     key: "dot-product".into(),
                     title: "Compute dot products".into(),
                     description: "Compute and interpret a dot product.".into(),
+                    cognitive_level: CognitiveLevel::Apply,
+                    success_criteria: "Calculate the dot product of two vectors and correctly interpret its sign in a supplied example.".into(),
                     prerequisites: vec!["vectors".into()],
                 },
             ],
@@ -421,6 +466,23 @@ mod tests {
                 .unwrap_err()
                 .contains("Duplicate learning")
         );
+    }
+
+    #[test]
+    fn requires_measurable_success_criteria_and_supports_cognitive_levels() {
+        let mut course = blueprint();
+        course.outcomes[0].success_criteria.clear();
+        assert!(
+            course
+                .validate()
+                .unwrap_err()
+                .contains("success criteria cannot be empty")
+        );
+        assert_eq!(
+            CognitiveLevel::parse("analyze"),
+            Some(CognitiveLevel::Analyze)
+        );
+        assert_eq!(CognitiveLevel::Create.as_str(), "create");
     }
 
     #[test]

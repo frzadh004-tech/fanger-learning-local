@@ -7,7 +7,9 @@ use crate::{
             send_chat_async,
         },
         conversations::{Conversation, ConversationStore},
-        providers::{ProviderConfig, ProviderStore, test_chat_completion, test_connection},
+        providers::{
+            ProviderConfig, ProviderStore, discover_models, test_chat_completion, test_connection,
+        },
     },
     database::Database,
     interaction,
@@ -156,6 +158,17 @@ pub(crate) enum ChatEvent {
     },
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LessonContentGenerationRequest {
+    lesson_id: String,
+    prompt: String,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct LessonContentGenerationCheckpoint {
+    response: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct NoteForm {
     pub id: Option<String>,
@@ -230,6 +243,7 @@ pub struct App {
     pub learning_plan_difficulty_pending: Option<String>,
     pub pending_learning_plan: Option<crate::ai::learning_plan::LearningPlan>,
     pub lesson_content_pending: Option<String>,
+    lesson_content_job_id: Option<String>,
     pub reader_section_selected: usize,
     pub reader_scroll: u16,
     pub note_form: Option<NoteForm>,
@@ -270,6 +284,8 @@ pub struct App {
     pub provider_form: Option<ProviderConfig>,
     pub provider_api_key: String,
     pub provider_field: usize,
+    provider_model_picker_open: bool,
+    provider_model_selected: usize,
     pub conversation_store: ConversationStore,
     pub conversation_load_error: Option<String>,
     pub conversation_selected: usize,
@@ -301,6 +317,8 @@ pub struct App {
 
 impl App {
     pub fn new(database: Database) -> Result<Self, crate::database::DatabaseError> {
+        database.generation_jobs().recover_interrupted()?;
+        let resumable_generation_jobs = database.generation_jobs().list_resumable()?;
         let (store, provider_load_error) = ProviderStore::load_with_error();
         let (conversation_store, conversation_load_error) = ConversationStore::load_with_error();
         let (settings, settings_load_error) = crate::settings::Settings::load_with_error();
@@ -334,6 +352,7 @@ impl App {
             learning_plan_difficulty_pending: None,
             pending_learning_plan: None,
             lesson_content_pending: None,
+            lesson_content_job_id: None,
             reader_section_selected: 0,
             reader_scroll: 0,
             note_form: None,
@@ -358,9 +377,16 @@ impl App {
             search: String::new(),
             palette_input: String::new(),
             palette_selected: 0,
-            message: settings_load_error
-                .clone()
-                .unwrap_or_else(|| "Ready".into()),
+            message: settings_load_error.clone().unwrap_or_else(|| {
+                if resumable_generation_jobs.is_empty() {
+                    "Ready".into()
+                } else {
+                    format!(
+                        "{} unfinished generation job(s) are available to inspect or resume.",
+                        resumable_generation_jobs.len()
+                    )
+                }
+            }),
             provider_store: store,
             provider_load_error: provider_load_error.clone(),
             provider_selected: 0,
@@ -378,6 +404,8 @@ impl App {
             provider_form: None,
             provider_api_key: String::new(),
             provider_field: 0,
+            provider_model_picker_open: false,
+            provider_model_selected: 0,
             conversation_store,
             conversation_load_error: conversation_load_error.clone(),
             conversation_selected: 0,
@@ -476,6 +504,8 @@ fn poll_chat_events(app: &mut App) {
     let mut received_done = false;
     let mut latest_status = None;
     let mut generation_completed = false;
+    let mut generation_cancelled = false;
+    let mut generation_error = None;
     if let Some(rx) = &app.chat_rx {
         loop {
             match rx.try_recv() {
@@ -486,11 +516,13 @@ fn poll_chat_events(app: &mut App) {
                     match event {
                         ChatEvent::Interrupted { reason, .. } => {
                             latest_status = Some(format!("Interrupted: {reason}"));
+                            generation_error = Some(reason);
                             app.ai_status = AiStatus::Error;
                         }
                         ChatEvent::Stopped { .. } => {
                             latest_status =
                                 Some("Generation stopped; partial response retained".into());
+                            generation_cancelled = true;
                             app.ai_status = AiStatus::Offline;
                         }
                         ChatEvent::Complete { .. } => {
@@ -515,6 +547,7 @@ fn poll_chat_events(app: &mut App) {
                     }
                     latest_status =
                         Some("Interrupted: generation worker ended unexpectedly".into());
+                    generation_error = Some("Generation worker ended unexpectedly".into());
                     received_done = true;
                     break;
                 }
@@ -549,6 +582,7 @@ fn poll_chat_events(app: &mut App) {
             None
         };
         let completed_conversation_id = app.active_chat_conversation_id.clone();
+        let completed_lesson_job_id = app.lesson_content_job_id.clone();
         app.chat_generating = false;
         app.chat_rx = None;
         app.chat_stop = None;
@@ -669,9 +703,52 @@ fn poll_chat_events(app: &mut App) {
         if let Some(lesson_id) = app.lesson_content_pending.take() {
             app.active_lesson_id = Some(lesson_id.clone());
             if let Some(response) = generated_response.as_deref() {
-                match crate::ai::lesson_content::parse_lesson_content(response).and_then(
-                    |content| persist_lesson_drafts(&mut app.database, &lesson_id, &content),
-                ) {
+                let result = if let Some(job_id) = completed_lesson_job_id.as_deref() {
+                    let checkpoint_payload =
+                        serde_json::to_string(&LessonContentGenerationCheckpoint {
+                            response: response.to_string(),
+                        })
+                        .map_err(|error| {
+                            format!("Could not encode lesson generation checkpoint: {error}")
+                        });
+                    checkpoint_payload
+                        .and_then(|payload| {
+                            app.database
+                                .generation_jobs()
+                                .checkpoint(
+                                    job_id,
+                                    crate::generation::GenerationStage::LessonContentGeneration,
+                                    "lesson-response",
+                                    &payload,
+                                )
+                                .map_err(|error| {
+                                    format!(
+                                        "Could not persist lesson generation checkpoint: {error}"
+                                    )
+                                })
+                        })
+                        .and_then(|_| {
+                            crate::ai::lesson_content::parse_lesson_content(response).map_err(
+                                |error| format!("Generated lesson response was rejected: {error}"),
+                            )
+                        })
+                        .and_then(|content| {
+                            persist_lesson_drafts_for_job(
+                                &mut app.database,
+                                job_id,
+                                &lesson_id,
+                                &content,
+                            )
+                            .map(|_| ())
+                        })
+                } else {
+                    crate::ai::lesson_content::parse_lesson_content(response)
+                        .map_err(|error| format!("Generated lesson response was rejected: {error}"))
+                        .and_then(|content| {
+                            persist_lesson_drafts(&mut app.database, &lesson_id, &content)
+                        })
+                };
+                match result {
                     Ok(()) => {
                         app.screen = Screen::ContinueLearning;
                         app.message =
@@ -738,6 +815,14 @@ fn poll_chat_events(app: &mut App) {
                         }
                     }
                     Err(error) => {
+                        if let Some(job_id) = completed_lesson_job_id.as_deref()
+                            && let Err(persist_error) =
+                                app.database.generation_jobs().fail(job_id, &error)
+                        {
+                            app.chat_status = format!(
+                                "Generation failed: {error}; failure state could not be saved: {persist_error}"
+                            );
+                        }
                         app.screen = Screen::ContinueLearning;
                         app.message = format!(
                             "Lesson draft generation failed: {error}. Accepted content and any previous draft are unchanged."
@@ -745,10 +830,31 @@ fn poll_chat_events(app: &mut App) {
                     }
                 }
             } else {
+                if let Some(job_id) = completed_lesson_job_id.as_deref() {
+                    let transition = if generation_cancelled {
+                        app.database.generation_jobs().cancel(job_id)
+                    } else {
+                        app.database.generation_jobs().fail(
+                            job_id,
+                            generation_error
+                                .as_deref()
+                                .unwrap_or("Lesson generation ended without a complete response"),
+                        )
+                    };
+                    if let Err(error) = transition {
+                        app.chat_status = format!(
+                            "Generation stopped, but job status could not be persisted: {error}"
+                        );
+                    }
+                }
                 app.screen = Screen::ContinueLearning;
-                app.message =
-                    "Lesson content generation did not complete. Existing content and drafts were preserved.".into();
+                app.message = if generation_cancelled {
+                    "Lesson generation cancelled. Existing content and drafts were preserved; resume is available.".into()
+                } else {
+                    "Lesson content generation failed. Existing content and drafts were preserved; retry is available.".into()
+                };
             }
+            app.lesson_content_job_id = None;
         }
     }
 }
@@ -1847,7 +1953,10 @@ fn start_learning_plan(app: &mut App) {
     app.message = format!("Creating the learning plan for {topic}…");
     app.screen = Screen::Tutor;
     send_chat(app);
-    if !app.chat_generating {
+    if app.chat_generating {
+        app.chat_status =
+            "Generating lesson content · this job is saved; Esc cancels and G resumes.".into();
+    } else {
         app.learning_plan_pending = false;
         app.learning_plan_topic = None;
         app.learning_plan_language_pending = None;
@@ -2029,14 +2138,164 @@ fn start_lesson_content_generation(app: &mut App, regenerate_draft: bool) {
     } else {
         "Generate complete, structured educational content for the current lesson.".into()
     };
-    app.lesson_content_pending = Some(lesson_id);
+
+    if !regenerate_draft {
+        let resumable = match app.database.generation_jobs().latest_for_lesson(&lesson_id) {
+            Ok(Some(job)) if job.status.can_resume() => Some(job),
+            Ok(_) => None,
+            Err(error) => {
+                app.message = format!("Could not inspect saved generation jobs: {error}");
+                return;
+            }
+        };
+        if let Some(job) = resumable {
+            if job.status == crate::generation::GenerationJobStatus::Failed {
+                match app.database.generation_jobs().retry(&job.id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        app.message =
+                            "The saved generation job could not enter retry state.".into();
+                        return;
+                    }
+                    Err(error) => {
+                        app.message = format!("Could not retry the saved generation job: {error}");
+                        return;
+                    }
+                }
+            }
+            match app.database.generation_jobs().start(&job.id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    app.message = "Saved generation job could not be started.".into();
+                    return;
+                }
+                Err(error) => {
+                    app.message = format!("Could not start saved generation job: {error}");
+                    return;
+                }
+            }
+            let checkpoint = match app.database.generation_jobs().get_checkpoint(
+                &job.id,
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+            ) {
+                Ok(checkpoint) => checkpoint,
+                Err(error) => {
+                    let _ = app.database.generation_jobs().fail(
+                        &job.id,
+                        &format!("Could not load generation checkpoint: {error}"),
+                    );
+                    app.message = format!("Could not load saved generation checkpoint: {error}");
+                    return;
+                }
+            };
+            if let Some(checkpoint) = checkpoint {
+                let saved_response = serde_json::from_str::<LessonContentGenerationCheckpoint>(
+                    &checkpoint.payload_json,
+                );
+                let result = saved_response
+                    .map_err(|error| {
+                        format!("Saved lesson response checkpoint is invalid: {error}")
+                    })
+                    .and_then(|saved| {
+                        crate::ai::lesson_content::parse_lesson_content(&saved.response)
+                            .map_err(|error| format!("Saved lesson response is invalid: {error}"))
+                    })
+                    .and_then(|content| {
+                        persist_lesson_drafts_for_job(
+                            &mut app.database,
+                            &job.id,
+                            &lesson_id,
+                            &content,
+                        )
+                    });
+                match result {
+                    Ok(count) => {
+                        app.message = format!(
+                            "Recovered and saved {count} lesson draft section(s) from the last checkpoint."
+                        );
+                        app.screen = Screen::ContinueLearning;
+                    }
+                    Err(error) => {
+                        let _ = app.database.generation_jobs().fail(&job.id, &error);
+                        app.message = format!(
+                            "Could not recover saved generation output: {error}. Retry remains available."
+                        );
+                    }
+                }
+                return;
+            }
+
+            let request =
+                match serde_json::from_str::<LessonContentGenerationRequest>(&job.request_json) {
+                    Ok(request) if request.lesson_id == lesson_id => request,
+                    Ok(_) => {
+                        let error = "Saved generation request references a different lesson";
+                        let _ = app.database.generation_jobs().fail(&job.id, error);
+                        app.message = format!("{error}; the saved job was not run.");
+                        return;
+                    }
+                    Err(error) => {
+                        let message = format!("Saved generation request is invalid: {error}");
+                        let _ = app.database.generation_jobs().fail(&job.id, &message);
+                        app.message = message;
+                        return;
+                    }
+                };
+            run_lesson_content_job(app, &lesson_id, &job.id, request.prompt);
+            return;
+        }
+    }
+
+    let request = LessonContentGenerationRequest {
+        lesson_id: lesson_id.clone(),
+        prompt,
+    };
+    let request_json = match serde_json::to_string(&request) {
+        Ok(request) => request,
+        Err(error) => {
+            app.message = format!("Could not save lesson generation request: {error}");
+            return;
+        }
+    };
+    let job_id = new_academic_id("generation");
+    if let Err(error) =
+        app.database
+            .generation_jobs()
+            .create_lesson_content(&job_id, &lesson_id, &request_json)
+    {
+        app.message = format!("Could not create persistent generation job: {error}");
+        return;
+    }
+    if let Err(error) = app.database.generation_jobs().start(&job_id) {
+        app.message = format!("Could not start persistent generation job: {error}");
+        return;
+    }
+    run_lesson_content_job(app, &lesson_id, &job_id, request.prompt);
+}
+
+fn run_lesson_content_job(app: &mut App, lesson_id: &str, job_id: &str, prompt: String) {
+    app.lesson_content_pending = Some(lesson_id.to_string());
+    app.lesson_content_job_id = Some(job_id.to_string());
     app.chat_input = prompt;
     app.screen = Screen::Tutor;
     send_chat(app);
     if !app.chat_generating {
+        if let Err(error) = app
+            .database
+            .generation_jobs()
+            .fail(job_id, &app.chat_status)
+        {
+            app.message = format!(
+                "{}; could not persist generation failure: {error}",
+                app.chat_status
+            );
+        } else {
+            app.message = app.chat_status.clone();
+        }
         app.lesson_content_pending = None;
+        app.lesson_content_job_id = None;
         app.screen = Screen::ContinueLearning;
-        app.message = app.chat_status.clone();
     }
 }
 
@@ -2160,66 +2419,7 @@ fn persist_lesson_drafts(
     let lesson_id = lesson_id.to_string();
     database
         .transaction(|repositories| {
-            if repositories.lessons().get(&lesson_id)?.is_none() {
-                return Err(crate::database::DatabaseError::InvalidData(
-                    "The lesson no longer exists".into(),
-                ));
-            }
-            let section_repository = repositories.lesson_sections();
-            let accepted = section_repository.list_for_lesson(&lesson_id)?;
-            let drafts = section_repository.list_drafts_for_lesson(&lesson_id)?;
-            let mut seen = accepted
-                .iter()
-                .map(|section| {
-                    (
-                        section.title.trim().to_lowercase(),
-                        section.content.trim().to_lowercase(),
-                    )
-                })
-                .chain(drafts.iter().map(|section| {
-                    (
-                        section.title.trim().to_lowercase(),
-                        section.content.trim().to_lowercase(),
-                    )
-                }))
-                .collect::<std::collections::HashSet<_>>();
-            let next_position = accepted
-                .iter()
-                .map(|section| section.position)
-                .chain(drafts.iter().map(|section| section.position))
-                .max()
-                .unwrap_or(-1)
-                + 1;
-            let mut inserted = 0_i64;
-            for section in &content.sections {
-                let signature = (
-                    section.title.trim().to_lowercase(),
-                    section.content.trim().to_lowercase(),
-                );
-                if !seen.insert(signature) {
-                    continue;
-                }
-                let section_type = crate::database::repositories::LessonSectionType::from_key(
-                    &section.section_type,
-                )
-                .ok_or_else(|| {
-                    crate::database::DatabaseError::InvalidData(format!(
-                        "Unsupported lesson section type: {}",
-                        section.section_type
-                    ))
-                })?;
-                section_repository.create_draft(
-                    &crate::database::repositories::LessonSectionDraft {
-                        id: new_academic_id("lesson-draft"),
-                        lesson_id: lesson_id.clone(),
-                        title: section.title.clone(),
-                        section_type,
-                        content: section.content.clone(),
-                        position: next_position + inserted,
-                    },
-                )?;
-                inserted += 1;
-            }
+            let inserted = insert_lesson_drafts(repositories, &lesson_id, content)?;
             if inserted == 0 {
                 return Err(crate::database::DatabaseError::InvalidData(
                     "The generated sections duplicate existing accepted or draft content.".into(),
@@ -2228,6 +2428,136 @@ fn persist_lesson_drafts(
             Ok(())
         })
         .map_err(|error| format!("Could not save lesson draft: {error}"))
+}
+
+fn persist_lesson_drafts_for_job(
+    database: &mut Database,
+    job_id: &str,
+    lesson_id: &str,
+    content: &crate::ai::lesson_content::LessonContent,
+) -> Result<usize, String> {
+    crate::ai::lesson_content::validate_lesson_content(content)?;
+    let response = database
+        .generation_jobs()
+        .get_checkpoint(
+            job_id,
+            crate::generation::GenerationStage::LessonContentGeneration,
+            "lesson-response",
+        )
+        .map_err(|error| format!("Could not load the saved generation checkpoint: {error}"))?
+        .ok_or_else(|| "The completed lesson response has no durable checkpoint.".to_string())?;
+    if response.persisted {
+        return Err("Generation checkpoint was already persisted before finalization.".into());
+    }
+    let lesson_id = lesson_id.to_string();
+    database
+        .transaction(|repositories| {
+            if repositories.lessons().get(&lesson_id)?.is_none() {
+                return Err(crate::database::DatabaseError::InvalidData(
+                    "The lesson no longer exists".into(),
+                ));
+            }
+            let inserted = insert_lesson_drafts(repositories, &lesson_id, content)?;
+            if inserted == 0 {
+                return Err(crate::database::DatabaseError::InvalidData(
+                    "The generated sections duplicate existing accepted or draft content.".into(),
+                ));
+            }
+            let jobs = repositories.generation_jobs();
+            if !jobs.mark_checkpoint_persisted(
+                job_id,
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+            )? {
+                return Err(crate::database::DatabaseError::InvalidData(
+                    "Generation checkpoint could not be marked persisted".into(),
+                ));
+            }
+            if !jobs.set_progress(
+                job_id,
+                crate::generation::GenerationStage::LessonValidation,
+                inserted as u32,
+                inserted as u32,
+                "Validated lesson draft sections",
+            )? {
+                return Err(crate::database::DatabaseError::InvalidData(
+                    "Generation job is no longer active; lesson drafts were not committed".into(),
+                ));
+            }
+            if !jobs.complete(job_id)? {
+                return Err(crate::database::DatabaseError::InvalidData(
+                    "Generation job could not be completed; lesson drafts were not committed"
+                        .into(),
+                ));
+            }
+            Ok(inserted)
+        })
+        .map_err(|error| format!("Could not commit lesson draft and checkpoint: {error}"))
+}
+
+fn insert_lesson_drafts(
+    repositories: &crate::database::repositories::Repositories<'_>,
+    lesson_id: &str,
+    content: &crate::ai::lesson_content::LessonContent,
+) -> Result<usize, crate::database::DatabaseError> {
+    if repositories.lessons().get(lesson_id)?.is_none() {
+        return Err(crate::database::DatabaseError::InvalidData(
+            "The lesson no longer exists".into(),
+        ));
+    }
+    let section_repository = repositories.lesson_sections();
+    let accepted = section_repository.list_for_lesson(lesson_id)?;
+    let drafts = section_repository.list_drafts_for_lesson(lesson_id)?;
+    let mut seen = accepted
+        .iter()
+        .map(|section| {
+            (
+                section.title.trim().to_lowercase(),
+                section.content.trim().to_lowercase(),
+            )
+        })
+        .chain(drafts.iter().map(|section| {
+            (
+                section.title.trim().to_lowercase(),
+                section.content.trim().to_lowercase(),
+            )
+        }))
+        .collect::<std::collections::HashSet<_>>();
+    let next_position = accepted
+        .iter()
+        .map(|section| section.position)
+        .chain(drafts.iter().map(|section| section.position))
+        .max()
+        .unwrap_or(-1)
+        + 1;
+    let mut inserted = 0_i64;
+    for section in &content.sections {
+        let signature = (
+            section.title.trim().to_lowercase(),
+            section.content.trim().to_lowercase(),
+        );
+        if !seen.insert(signature) {
+            continue;
+        }
+        let section_type =
+            crate::database::repositories::LessonSectionType::from_key(&section.section_type)
+                .ok_or_else(|| {
+                    crate::database::DatabaseError::InvalidData(format!(
+                        "Unsupported lesson section type: {}",
+                        section.section_type
+                    ))
+                })?;
+        section_repository.create_draft(&crate::database::repositories::LessonSectionDraft {
+            id: new_academic_id("lesson-draft"),
+            lesson_id: lesson_id.to_string(),
+            title: section.title.clone(),
+            section_type,
+            content: section.content.clone(),
+            position: next_position + inserted,
+        })?;
+        inserted += 1;
+    }
+    Ok(inserted as usize)
 }
 
 fn accept_lesson_draft(app: &mut App) {
@@ -4539,11 +4869,44 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         return Ok(false);
     }
     if app.provider_form_open {
+        if app.provider_model_picker_open {
+            match code {
+                KeyCode::Esc => app.provider_model_picker_open = false,
+                KeyCode::Up => {
+                    app.provider_model_selected = app.provider_model_selected.saturating_sub(1);
+                }
+                KeyCode::Down => {
+                    let count = app
+                        .provider_form
+                        .as_ref()
+                        .map_or(0, |provider| provider.available_models.len());
+                    app.provider_model_selected = app
+                        .provider_model_selected
+                        .saturating_add(1)
+                        .min(count.saturating_sub(1));
+                }
+                KeyCode::Enter => {
+                    if let Some(provider) = app.provider_form.as_mut()
+                        && let Some(model) = provider
+                            .available_models
+                            .get(app.provider_model_selected)
+                            .cloned()
+                    {
+                        provider.model = model.clone();
+                        app.provider_status = format!("Selected model: {model}");
+                    }
+                    app.provider_model_picker_open = false;
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
         match code {
             KeyCode::Esc => {
                 app.provider_form_open = false;
                 app.provider_form = None;
                 app.provider_api_key.clear();
+                app.provider_model_picker_open = false;
                 app.provider_status = "Provider editing cancelled".into();
             }
             KeyCode::Tab => app.provider_field = (app.provider_field + 1) % 12,
@@ -4589,6 +4952,37 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             KeyCode::Char(' ') if app.provider_field == 10 => {
                 if let Some(p) = app.provider_form.as_mut() {
                     p.enabled = !p.enabled;
+                }
+            }
+            KeyCode::Char('m') if modifiers.contains(KeyModifiers::CONTROL) => {
+                if let Some(mut provider) = app.provider_form.clone() {
+                    match discover_models(&provider, Some(app.provider_api_key.as_str())) {
+                        Ok(models) if models.is_empty() => {
+                            provider.available_models.clear();
+                            app.provider_form = Some(provider);
+                            app.provider_status =
+                                "Provider returned no models; enter the model ID manually.".into();
+                        }
+                        Ok(models) => {
+                            provider.available_models = models;
+                            app.provider_model_selected = provider
+                                .available_models
+                                .iter()
+                                .position(|model| model == &provider.model)
+                                .unwrap_or(0);
+                            app.provider_status = format!(
+                                "Loaded {} model(s); use ↑/↓ and Enter to select.",
+                                provider.available_models.len()
+                            );
+                            app.provider_form = Some(provider);
+                            app.provider_model_picker_open = true;
+                        }
+                        Err(error) => {
+                            app.provider_status = format!(
+                                "Could not list models: {error}. You can enter a model ID manually."
+                            );
+                        }
+                    }
                 }
             }
             KeyCode::Char(c)
@@ -4655,6 +5049,17 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     }
                     match crate::ai::providers::validate(&p) {
                         Ok(()) => {
+                            let previous_api_key = if app.provider_api_key.is_empty() {
+                                None
+                            } else {
+                                match crate::ai::secrets::get_api_key_if_present(&p.id) {
+                                    Ok(key) => key,
+                                    Err(error) => {
+                                        app.provider_status = error;
+                                        return Ok(false);
+                                    }
+                                }
+                            };
                             if !app.provider_api_key.is_empty()
                                 && let Err(e) =
                                     crate::ai::secrets::set_api_key(&p.id, &app.provider_api_key)
@@ -4673,6 +5078,9 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                             } else {
                                 app.provider_store.providers.push(p.clone());
                             }
+                            if app.provider_store.active_provider.is_none() && p.enabled {
+                                app.provider_store.active_provider = Some(p.id.clone());
+                            }
                             app.provider_status = match app.provider_store.save() {
                                 Ok(()) => {
                                     app.provider_form_open = false;
@@ -4682,7 +5090,26 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                                 }
                                 Err(e) => {
                                     app.provider_store = previous_store;
-                                    format!("Save failed; changes were not applied: {e}")
+                                    if !app.provider_api_key.is_empty() {
+                                        let restore_result = match previous_api_key {
+                                            Some(previous_key) => crate::ai::secrets::set_api_key(
+                                                &p.id,
+                                                &previous_key,
+                                            ),
+                                            None => crate::ai::secrets::delete_api_key(&p.id),
+                                        };
+                                        if let Err(restore_error) = restore_result {
+                                            format!(
+                                                "Save failed: {e}; API key rollback also failed: {restore_error}"
+                                            )
+                                        } else {
+                                            format!(
+                                                "Save failed; provider and API key changes were rolled back: {e}"
+                                            )
+                                        }
+                                    } else {
+                                        format!("Save failed; changes were not applied: {e}")
+                                    }
                                 }
                             };
                         }
@@ -7183,6 +7610,23 @@ mod audit_tests {
     }
 
     #[test]
+    fn provider_model_picker_selects_a_discovered_model() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_form_open = true;
+        app.provider_form = Some(ProviderConfig {
+            available_models: vec!["model-a".into(), "model-b".into()],
+            ..ProviderConfig::default()
+        });
+        app.provider_model_picker_open = true;
+
+        assert!(!handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE).unwrap());
+        assert!(!handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.provider_form.as_ref().unwrap().model, "model-b");
+        assert!(!app.provider_model_picker_open);
+    }
+
+    #[test]
     fn provider_delete_confirmation_cancels_without_mutating_configuration() {
         let (_temporary, database) = TemporaryDatabase::open();
         let mut app = App::new(database).unwrap();
@@ -8425,6 +8869,123 @@ mod audit_tests {
                 .is_empty()
         );
     }
+
+    #[test]
+    fn interrupted_lesson_generation_resumes_from_checkpoint_without_provider_call() {
+        let (temporary, mut database) = TemporaryDatabase::open();
+        database
+            .transaction(|repositories| {
+                repositories
+                    .academies()
+                    .create(&crate::database::repositories::Academy::new(
+                        "resume-academy",
+                        "RESUME",
+                        "Resume Academy",
+                        "",
+                    ))?;
+                repositories
+                    .courses()
+                    .create(&crate::database::repositories::Course::new(
+                        "resume-course",
+                        "resume-academy",
+                        "Resume Course",
+                    ))?;
+                repositories.modules().create(
+                    &crate::database::repositories::LearningModule::new(
+                        "resume-module",
+                        "resume-course",
+                        "Resume Module",
+                    ),
+                )?;
+                repositories
+                    .chapters()
+                    .create(&crate::database::repositories::Chapter::new(
+                        "resume-chapter",
+                        "resume-module",
+                        "Resume Chapter",
+                    ))?;
+                repositories
+                    .lessons()
+                    .create(&crate::database::repositories::Lesson::new(
+                        "resume-lesson",
+                        "resume-chapter",
+                        "Resume Lesson",
+                    ))?;
+                Ok(())
+            })
+            .unwrap();
+        let request = serde_json::to_string(&LessonContentGenerationRequest {
+            lesson_id: "resume-lesson".into(),
+            prompt: "Original generation request".into(),
+        })
+        .unwrap();
+        database
+            .generation_jobs()
+            .create_lesson_content("resume-job", "resume-lesson", &request)
+            .unwrap();
+        database.generation_jobs().start("resume-job").unwrap();
+        let response = r#"{"sections":[{"title":"Introduction","type":"text","content":"Introduction content"},{"title":"Example","type":"code","content":"Example content"},{"title":"Summary","type":"summary","content":"Summary content"}]}"#;
+        let checkpoint = serde_json::to_string(&LessonContentGenerationCheckpoint {
+            response: response.into(),
+        })
+        .unwrap();
+        database
+            .generation_jobs()
+            .checkpoint(
+                "resume-job",
+                crate::generation::GenerationStage::LessonContentGeneration,
+                "lesson-response",
+                &checkpoint,
+            )
+            .unwrap();
+        drop(database);
+
+        let database = Database::open(&temporary.path).unwrap();
+        let mut app = App::new(database).unwrap();
+        app.active_lesson_id = Some("resume-lesson".into());
+        app.screen = Screen::ContinueLearning;
+        start_lesson_content_generation(&mut app, false);
+
+        let job = app
+            .database
+            .generation_jobs()
+            .get("resume-job")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.status,
+            crate::generation::GenerationJobStatus::Completed
+        );
+        assert_eq!(job.progress, 3);
+        assert_eq!(job.total_items, 3);
+        assert!(
+            app.database
+                .generation_jobs()
+                .get_checkpoint(
+                    "resume-job",
+                    crate::generation::GenerationStage::LessonContentGeneration,
+                    "lesson-response",
+                )
+                .unwrap()
+                .unwrap()
+                .persisted
+        );
+        assert_eq!(
+            app.database
+                .lesson_sections()
+                .list_drafts_for_lesson("resume-lesson")
+                .unwrap()
+                .len(),
+            3
+        );
+        assert!(
+            app.database
+                .lesson_sections()
+                .list_for_lesson("resume-lesson")
+                .unwrap()
+                .is_empty()
+        );
+    }
 }
 
 fn render_provider_form(frame: &mut Frame, app: &mut App) {
@@ -8507,7 +9068,52 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
         Span::styled("Esc", theme::accent()),
         Span::raw(" cancel"),
     ]));
+    lines.push(Line::from(Span::styled(
+        format!(
+            "Ctrl+M list models · {} model(s) available",
+            p.available_models.len()
+        ),
+        theme::accent(),
+    )));
+    if crate::ai::providers::uses_unencrypted_remote_http(p) {
+        lines.push(Line::from(Span::styled(
+            "Warning: HTTP does not encrypt API keys or traffic.",
+            Style::default().fg(theme::palette().warning),
+        )));
+    }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+    if app.provider_model_picker_open && !p.available_models.is_empty() {
+        let height = (p.available_models.len().min(12) as u16 + 2).min(inner.height);
+        let width = 40.min(inner.width);
+        let picker = Rect::new(
+            inner.x + inner.width.saturating_sub(width) / 2,
+            inner.y + inner.height.saturating_sub(height) / 2,
+            width,
+            height,
+        );
+        frame.render_widget(Clear, picker);
+        let options = p
+            .available_models
+            .iter()
+            .enumerate()
+            .map(|(index, model)| {
+                let marker = if index == app.provider_model_selected {
+                    "› "
+                } else {
+                    "  "
+                };
+                ListItem::new(format!("{marker}{model}"))
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(
+            List::new(options).block(
+                Block::default()
+                    .title(" Select model · Enter ")
+                    .borders(Borders::ALL),
+            ),
+            picker,
+        );
+    }
 }
 
 fn render_palette(frame: &mut Frame, app: &mut App) {
