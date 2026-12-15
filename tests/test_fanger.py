@@ -5,6 +5,9 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import subprocess
+import sys
+import threading
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -1603,6 +1606,236 @@ def test_provider_marketplace_connect_prefills_existing_setup(tmp_path: Path) ->
     asyncio.run(run())
 
 
+def test_provider_marketplace_uses_new_profile_for_an_existing_provider(
+    tmp_path: Path,
+) -> None:
+    from fanger.app import FangerApp
+
+    profile = ProviderProfile(
+        base_url="https://api.groq.com/openai/v1",
+        preset="custom",
+    )
+    config = FangerConfig(
+        provider=profile,
+        providers={"Groq": profile},
+        active_provider="Groq",
+    )
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._provider_marketplace_selected("groq")
+            await pilot.pause()
+            assert app.screen.query_one("#provider-name").value == "Groq-2"
+
+    asyncio.run(run())
+
+
+def test_chat_automatically_fails_over_to_another_provider_profile(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    primary = ProviderProfile(
+        base_url="https://primary.example.test/v1",
+        default_model="primary-model",
+        preset="custom",
+    )
+    backup = ProviderProfile(
+        base_url="https://backup.example.test/v1",
+        default_model="backup-model",
+        preset="custom",
+    )
+    config = FangerConfig(
+        provider=primary,
+        providers={"primary": primary, "backup": backup},
+        active_provider="primary",
+    )
+    attempts: list[tuple[str, str, str, int]] = []
+
+    async def failing_then_successful_stream(
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict[str, object]],
+        timeout: int,
+        **kwargs: object,
+    ):
+        del messages
+        attempts.append((base_url, api_key, model, int(kwargs["retries"])))
+        if base_url == primary.base_url:
+            request = httpx.Request("POST", base_url + "/chat/completions")
+            response = httpx.Response(429, request=request)
+            raise httpx.HTTPStatusError("quota exhausted", request=request, response=response)
+        yield ProviderEvent("text", text="Backup provider replied.")
+        yield ProviderEvent("done")
+
+    monkeypatch.setattr(app_module, "stream_events", failing_then_successful_stream)
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
+    app.credentials.set("primary", "primary-key")
+    app.credentials.set("backup", "backup-key")
+    app.demo = False
+
+    async def run() -> None:
+        async with app.run_test():
+            await app._send_prompt("Test automatic failover")
+            assert app.run_task is not None
+            await app.run_task
+            assert app.session.messages[-1].content == "Backup provider replied."
+            assert app.config.active_provider == "backup"
+            assert app.session.model == "backup-model"
+
+    asyncio.run(run())
+    assert attempts == [
+        (primary.base_url, "primary-key", "primary-model", 0),
+        (backup.base_url, "backup-key", "backup-model", 0),
+    ]
+
+
+def test_chat_does_not_fail_over_after_partial_provider_response(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    primary = ProviderProfile(
+        base_url="https://primary.example.test/v1",
+        default_model="primary-model",
+        preset="custom",
+    )
+    backup = ProviderProfile(
+        base_url="https://backup.example.test/v1",
+        default_model="backup-model",
+        preset="custom",
+    )
+    config = FangerConfig(
+        provider=primary,
+        providers={"primary": primary, "backup": backup},
+        active_provider="primary",
+    )
+    attempted_urls: list[str] = []
+
+    async def partial_then_failure(
+        base_url: str,
+        api_key: str,
+        model: str,
+        messages: list[dict[str, object]],
+        timeout: int,
+        **kwargs: object,
+    ):
+        del api_key, model, messages, timeout, kwargs
+        attempted_urls.append(base_url)
+        yield ProviderEvent("text", text="Partial response.")
+        request = httpx.Request("POST", base_url + "/chat/completions")
+        response = httpx.Response(502, request=request)
+        raise httpx.HTTPStatusError("provider disconnected", request=request, response=response)
+
+    monkeypatch.setattr(app_module, "stream_events", partial_then_failure)
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
+    app.credentials.set("primary", "primary-key")
+    app.credentials.set("backup", "backup-key")
+    app.demo = False
+
+    async def run() -> None:
+        async with app.run_test():
+            await app._send_prompt("Test partial response handling")
+            assert app.run_task is not None
+            await app.run_task
+            assert "Partial response." in app.session.messages[-1].content
+            assert "Request failed" in app.session.messages[-1].content
+            assert app.config.active_provider == "primary"
+
+    asyncio.run(run())
+    assert attempted_urls == [primary.base_url]
+
+
+def test_tutor_course_generation_fails_over_to_another_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+
+    primary = ProviderProfile(
+        base_url="https://primary.example.test/v1",
+        default_model="primary-model",
+        preset="custom",
+    )
+    backup = ProviderProfile(
+        base_url="https://backup.example.test/v1",
+        default_model="backup-model",
+        preset="custom",
+    )
+    config = FangerConfig(
+        provider=primary,
+        providers={"primary": primary, "backup": backup},
+        active_provider="primary",
+    )
+    attempted_urls: list[str] = []
+
+    async def failing_then_successful_course(
+        base_url: str,
+        api_key: str,
+        model: str,
+        topic: str,
+        language: str,
+        difficulty: str,
+        timeout: int,
+    ) -> CourseDraft:
+        del api_key, model, topic, language, difficulty, timeout
+        attempted_urls.append(base_url)
+        if base_url == primary.base_url:
+            request = httpx.Request("POST", base_url + "/chat/completions")
+            response = httpx.Response(429, request=request)
+            raise httpx.HTTPStatusError("quota exhausted", request=request, response=response)
+        return _sample_course_draft()
+
+    monkeypatch.setattr(app_module, "generate_course", failing_then_successful_course)
+    learning = LearningStore(tmp_path / "learning.sqlite3")
+    app = FangerApp(
+        tmp_path,
+        config=config,
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=learning,
+    )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
+    app.credentials.set("primary", "primary-key")
+    app.credentials.set("backup", "backup-key")
+    monkeypatch.setattr(app, "_open_learning_workspace", lambda *args, **kwargs: None)
+
+    async def run() -> None:
+        async with app.run_test():
+            app.session.agent = "tutor"
+            await app._generate_course_from_topic("Python")
+            assert app.config.active_provider == "backup"
+            assert app.session.model == "backup-model"
+            assert learning.courses()[0].title == "Python from zero"
+
+    asyncio.run(run())
+    assert attempted_urls == [primary.base_url, backup.base_url]
+    learning.close()
+
+
 def test_provider_setup_uses_environment_key_and_selects_model(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2493,11 +2726,46 @@ def test_project_tree_refreshes_for_external_file_changes(tmp_path: Path) -> Non
         async with app.run_test() as pilot:
             external = tmp_path / "external.txt"
             external.write_text("created outside", encoding="utf-8")
-            await pilot.pause(3.2)
             tree = app.query_one("#file-tree", DirectoryTree)
+            await tree._refresh_if_changed()
             assert "external.txt" in tree._snapshot
 
     asyncio.run(run())
+
+
+def test_project_tree_snapshot_runs_off_event_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fanger.ui.file_tree import ProjectTree
+
+    tree = ProjectTree(tmp_path)
+    loop_thread = threading.get_ident()
+    scan_threads: list[int] = []
+
+    def capture_snapshot() -> dict[str, tuple[int, int]]:
+        scan_threads.append(threading.get_ident())
+        return tree._snapshot
+
+    monkeypatch.setattr(tree, "_capture_snapshot", capture_snapshot)
+    asyncio.run(tree._refresh_if_changed())
+
+    assert scan_threads
+    assert scan_threads[0] != loop_thread
+
+
+def test_python_module_help_option() -> None:
+    result = subprocess.run(
+        [sys.executable, "-m", "fanger", "--help"],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+
+    assert result.returncode == 0
+    assert "project root" in result.stdout
 
 
 def test_non_build_agent_cannot_run_user_shell(tmp_path: Path) -> None:

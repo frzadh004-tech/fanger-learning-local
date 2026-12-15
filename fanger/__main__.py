@@ -13,6 +13,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="fanger")
     parser.add_argument("project", nargs="?", default=".", help="project root")
     args = parser.parse_args()
+
     FangerApp(project_root=Path(args.project).expanduser().resolve()).run()
 
 

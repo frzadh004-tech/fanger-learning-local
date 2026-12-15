@@ -63,8 +63,11 @@ async def stream_events(
     timeout: int = 60,
     tools: list[dict[str, object]] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    retries: int = 3,
 ) -> AsyncIterator[ProviderEvent]:
     """Stream normalized text and complete tool calls from chat completions."""
+    if retries < 0:
+        raise ValueError("Provider retries cannot be negative")
     url = f"{base_url.rstrip('/')}/chat/completions"
     payload: dict[str, object] = {
         "model": model,
@@ -74,7 +77,7 @@ async def stream_events(
     }
     if tools:
         payload["tools"] = tools
-    for attempt in range(4):
+    for attempt in range(retries + 1):
         async with httpx.AsyncClient(
             timeout=timeout,
             transport=transport,
@@ -87,7 +90,7 @@ async def stream_events(
                 json=payload,
             ) as response:
                 if response.status_code == 429 or response.status_code >= 500:
-                    if attempt < 3:
+                    if attempt < retries:
                         await asyncio.sleep(_retry_delay(response, attempt))
                         continue
                 response.raise_for_status()

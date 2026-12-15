@@ -177,7 +177,9 @@ class FangerApp(App[None]):
         self.sessions.save(self.session)
         self.sidebar_visible = True
         self.tree_visible = True
-        self.demo = not self._provider_configured()
+        self.demo = not bool(self._provider_candidates())
+        self._is_termux = bool(os.environ.get("TERMUX_VERSION"))
+        self._stream_render_interval = 0.2 if self._is_termux else 0.08
         self.run_task: asyncio.Task[None] | None = None
         self.show_thinking = True
         self.thinking_frame = 0
@@ -237,7 +239,10 @@ class FangerApp(App[None]):
         self._refresh_ui()
         self._apply_responsive_layout()
         self.query_one("#prompt", PromptInput).focus()
-        self.thinking_timer = self.set_interval(0.12, self._animate_thinking)
+        self.thinking_timer = self.set_interval(
+            0.5 if self._is_termux else 0.12,
+            self._animate_thinking,
+        )
         if self.history_load_error:
             self.notify(f"Unable to load prompt history: {self.history_load_error}", severity="error")
 
@@ -324,7 +329,7 @@ class FangerApp(App[None]):
     def _refresh_ui(self) -> None:
         provider = (
             f"{self.config.active_provider} · {self.session.model} · "
-            f"{'configured' if self._provider_configured() else 'demo'}"
+            f"{'configured' if not self.demo else 'demo'}"
         )
         mode = (
             t(f"home.mode.{self.mode}", self.language)
@@ -896,6 +901,7 @@ class FangerApp(App[None]):
         allow_tools: bool = True,
     ) -> None:
         api_key = ""
+        provider_name = self.config.active_provider
         current_message, current_view = message, view
         streamed_text = ""
         loop = asyncio.get_running_loop()
@@ -907,7 +913,7 @@ class FangerApp(App[None]):
             streamed_text += text
             current_message.content = redact_secrets(streamed_text, [api_key])
             now = loop.time()
-            if now - last_render >= 0.08:
+            if now - last_render >= self._stream_render_interval:
                 current_view.query_one(Markdown).update(current_message.content)
                 self.query_one("#messages", VerticalScroll).scroll_end(animate=False)
                 last_render = now
@@ -924,11 +930,12 @@ class FangerApp(App[None]):
                 ):
                     append_text(chunk)
             else:
-                api_key = self._provider_api_key()
-                if not self._provider_configured():
+                providers = self._provider_candidates()
+                if not providers:
                     raise RuntimeError(
-                        "Enter an API key in provider settings or configure a local endpoint."
+                        "Configure at least one provider with an API key or a local endpoint."
                     )
+                api_key = providers[0][2]
                 provider_messages: list[dict[str, object]] = [
                     {
                         "role": "system",
@@ -946,42 +953,91 @@ class FangerApp(App[None]):
                     if (provider_message := self._provider_message(item)) is not None
                 )
                 provider_messages.append({"role": "user", "content": prompt})
-                tools_allowed = (
-                    allow_tools
-                    and AGENTS[self.session.agent].tool_access
-                    and self.config.provider.supports_tools != "off"
-                    and not (
-                        self.config.provider.supports_tools == "auto"
-                        and self.config.provider.detected_tools is False
-                    )
-                )
                 offered_tools = (
                     TOOL_SCHEMAS if self.mode == "build" else PLAN_TOOL_SCHEMAS
                 )
                 executor = ToolExecutor(self.project_root)
                 for round_number in range(MAX_TOOL_ROUNDS):
                     calls: list[ToolCall] = []
-                    async for event in stream_events(
-                        self.config.provider.base_url,
-                        api_key,
-                        self.session.model,
-                        provider_messages,
-                        self.config.provider.timeout,
-                        tools=offered_tools if tools_allowed else None,
-                    ):
-                        if event.kind == "text":
-                            append_text(event.text)
-                        elif event.kind == "tool_call" and event.tool_call is not None:
-                            calls.append(event.tool_call)
-                        elif event.kind == "done" and event.usage is not None:
-                            self.session.prompt_tokens += event.usage.get("prompt_tokens", 0)
-                            self.session.completion_tokens += event.usage.get(
-                                "completion_tokens",
-                                0,
+                    providers = self._provider_candidates()
+                    if not providers:
+                        raise RuntimeError("No configured provider is available.")
+                    active_provider = self.config.active_provider
+                    active_model = self.session.model
+                    for provider_index, (name, profile, key) in enumerate(providers):
+                        try:
+                            model = self._provider_model_for_profile(
+                                name,
+                                profile,
+                                active_provider,
+                                active_model,
                             )
-                            self.session.usage_reported = True
-                            self.sessions.save(self.session)
-                            self._refresh_ui()
+                        except ValueError:
+                            if provider_index + 1 == len(providers):
+                                raise
+                            next_name = providers[provider_index + 1][0]
+                            self.notify(
+                                f"Provider {name} has no usable model; trying {next_name}.",
+                                severity="warning",
+                                markup=False,
+                            )
+                            continue
+                        api_key = key
+                        provider_name = name
+                        received_event = False
+                        provider_tools_allowed = (
+                            allow_tools
+                            and AGENTS[self.session.agent].tool_access
+                            and profile.supports_tools != "off"
+                            and not (
+                                profile.supports_tools == "auto"
+                                and profile.detected_tools is False
+                            )
+                        )
+                        try:
+                            async for event in stream_events(
+                                profile.base_url,
+                                key,
+                                model,
+                                provider_messages,
+                                profile.timeout,
+                                tools=offered_tools if provider_tools_allowed else None,
+                                retries=0,
+                            ):
+                                if not received_event:
+                                    received_event = True
+                                    if name != self.config.active_provider:
+                                        self.notify(
+                                            f"Switched to backup provider: {name}",
+                                            severity="warning",
+                                            markup=False,
+                                        )
+                                        self._activate_provider_fallback(name, model)
+                                    provider_name = name
+                                if event.kind == "text":
+                                    append_text(event.text)
+                                elif event.kind == "tool_call" and event.tool_call is not None:
+                                    calls.append(event.tool_call)
+                                elif event.kind == "done" and event.usage is not None:
+                                    self.session.prompt_tokens += event.usage.get("prompt_tokens", 0)
+                                    self.session.completion_tokens += event.usage.get(
+                                        "completion_tokens",
+                                        0,
+                                    )
+                                    self.session.usage_reported = True
+                                    self.sessions.save(self.session)
+                                    self._refresh_ui()
+                            break
+                        except (httpx.HTTPError, ProviderProtocolError, OSError) as error:
+                            if received_event or provider_index + 1 == len(providers):
+                                raise
+                            next_name = providers[provider_index + 1][0]
+                            self.notify(
+                                f"Provider {name} failed ({type(error).__name__}); "
+                                f"trying {next_name}.",
+                                severity="warning",
+                                markup=False,
+                            )
                     if not calls:
                         break
                     current_message.kind = "tool_calls"
@@ -1112,7 +1168,7 @@ class FangerApp(App[None]):
             if status_code in {401, 403}:
                 detail = provider_auth_error_message(
                     status_code,
-                    self._provider_key_source(),
+                    self._provider_key_source(profile_name=provider_name),
                     api_key,
                 )
             else:
@@ -1465,42 +1521,114 @@ class FangerApp(App[None]):
             index = names.index(self.config.active_provider)
             selected = names[(index + 1) % len(names)]
         self.config.select_provider(selected)
-        available_models = self.config.provider.models or self.config.models
-        if self.config.provider.default_model in available_models:
-            self.session.model = self.config.provider.default_model
-        elif available_models:
-            self.session.model = available_models[0]
-        self.demo = not self._provider_configured()
+        self.session.model = self._model_for_profile(
+            selected,
+            self.config.provider,
+            selected,
+            self.config.provider.default_model or self.session.model,
+        )
+        self.demo = not bool(self._provider_candidates())
         self.sessions.save(self.session)
         self._refresh_ui()
         self._save_config()
 
-    def _provider_api_key(self, profile: ProviderProfile | None = None) -> str:
-        selected = profile or self.config.provider
-        profile_name = self.config.active_provider
+    def _provider_api_key(
+        self,
+        profile: ProviderProfile | None = None,
+        profile_name: str | None = None,
+    ) -> str:
+        selected_name = profile_name or self.config.active_provider
+        selected = profile or self.config.providers[selected_name]
         key, _ = CredentialStore.resolve_source(
             self.credentials,
-            profile_name,
+            selected_name,
             selected.api_key_env,
         )
         return key
 
-    def _provider_key_source(self, profile: ProviderProfile | None = None) -> str:
-        selected = profile or self.config.provider
+    def _provider_key_source(
+        self,
+        profile: ProviderProfile | None = None,
+        profile_name: str | None = None,
+    ) -> str:
+        selected_name = profile_name or self.config.active_provider
+        selected = profile or self.config.providers[selected_name]
         _, source = CredentialStore.resolve_source(
             self.credentials,
-            self.config.active_provider,
+            selected_name,
             selected.api_key_env,
         )
         return source
 
-    def _provider_configured(self, profile: ProviderProfile | None = None) -> bool:
-        selected = profile or self.config.provider
+    def _provider_configured(
+        self,
+        profile: ProviderProfile | None = None,
+        profile_name: str | None = None,
+    ) -> bool:
+        selected_name = profile_name or self.config.active_provider
+        selected = profile or self.config.providers[selected_name]
         return (
-            bool(self._provider_api_key(selected))
+            bool(self._provider_api_key(selected, selected_name))
             or selected.preset in {"ollama", "lmstudio", "llamacpp"}
             or is_local_provider_url(selected.base_url)
         )
+
+    def _provider_candidates(self) -> list[tuple[str, ProviderProfile, str]]:
+        names = [self.config.active_provider]
+        names.extend(
+            name for name in self.config.providers if name != self.config.active_provider
+        )
+        candidates = []
+        for name in names:
+            profile = self.config.providers[name]
+            if name == self.config.active_provider:
+                configured = self._provider_configured()
+                api_key = self._provider_api_key()
+            else:
+                configured = self._provider_configured(profile, name)
+                api_key = self._provider_api_key(profile, name)
+            if configured:
+                candidates.append((name, profile, api_key))
+        return candidates
+
+    @staticmethod
+    def _model_for_profile(
+        name: str,
+        profile: ProviderProfile,
+        active_provider: str,
+        active_model: str,
+    ) -> str:
+        if name == active_provider:
+            return active_model
+        if profile.default_model:
+            return profile.default_model
+        if active_model in profile.models:
+            return active_model
+        if profile.models:
+            return profile.models[0]
+        return active_model
+
+    @staticmethod
+    def _provider_model_for_profile(
+        name: str,
+        profile: ProviderProfile,
+        active_provider: str,
+        active_model: str,
+    ) -> str:
+        return FangerApp._model_for_profile(
+            name,
+            profile,
+            active_provider,
+            active_model,
+        )
+
+    def _activate_provider_fallback(self, name: str, model: str) -> None:
+        self.config.select_provider(name)
+        self.session.model = model
+        self.demo = False
+        self.sessions.save(self.session)
+        self._save_config()
+        self._refresh_ui()
 
     def _configure_provider(self) -> None:
         profile = self.config.provider
@@ -1553,18 +1681,23 @@ class FangerApp(App[None]):
             "lmstudio": "lmstudio",
             "llamacpp": "llamacpp",
         }.get(provider_id, "custom")
-        saved_key_last4 = self.credentials.last_four(listing.name)
+        profile_name = listing.name
+        suffix = 2
+        while profile_name in self.config.providers:
+            profile_name = f"{listing.name}-{suffix}"
+            suffix += 1
+        saved_key_last4 = self.credentials.last_four(profile_name)
         self.push_screen(
             ProviderSetupScreen(
                 self.language,
-                name=listing.name,
+                name=profile_name,
                 base_url=listing.base_url,
                 api_key_env="",
                 preset=preset,
                 saved_key_last4=saved_key_last4,
                 active_source=self.credentials.resolve_source(
                     self.credentials,
-                    listing.name,
+                    profile_name,
                     "",
                 )[1],
                 models=[],
@@ -1599,7 +1732,9 @@ class FangerApp(App[None]):
             )
         existing_profile = self.config.providers.get(name)
         api_key_env = existing_profile.api_key_env if existing_profile else (
-            "OPENAI_API_KEY" if preset == "openai" else
+            ""
+            if entered_key
+            else "OPENAI_API_KEY" if preset == "openai" else
             "FREEMODEL_API_KEY" if preset == "freemodel" else
             "TOKENHARBOR_API_KEY" if preset == "tokenharbor" else ""
         )
@@ -1634,7 +1769,7 @@ class FangerApp(App[None]):
         if not self._save_config():
             return
         self.session.model = model or profile.default_model or self.session.model
-        self.demo = False if key or preset in {"ollama", "lmstudio", "llamacpp"} or is_local_provider_url(base_url) else True
+        self.demo = not bool(self._provider_candidates())
         self.sessions.save(self.session)
         self._refresh_ui()
         self.notify(
@@ -1655,7 +1790,7 @@ class FangerApp(App[None]):
         except (OSError, ValueError) as error:
             self.notify(f"Unable to forget the API key: {type(error).__name__}", severity="error", markup=False)
             return
-        self.demo = not self._provider_configured()
+        self.demo = not bool(self._provider_candidates())
         self.sessions.save(self.session)
         self._refresh_ui()
         self.notify("Saved API key forgotten · active source updated", markup=False)
@@ -1863,36 +1998,97 @@ class FangerApp(App[None]):
         if self.session.agent != "tutor":
             self.notify("Switch to the Tutor agent to create a learning course.", severity="warning")
             return
-        if not self._provider_configured():
+        providers = self._provider_candidates()
+        if not providers:
             self.notify("Configure and connect an AI provider before generating a course.", severity="warning")
             return
         self.notify(f"Designing a short course about {topic}…", markup=False)
-        try:
-            worker = self.run_worker(
-                generate_course(
-                    self.config.provider.base_url,
-                    self._provider_api_key(),
+        draft = None
+        selected_provider = self.config.active_provider
+        selected_model = self.session.model
+        selected_key = ""
+        last_failure: Exception | None = None
+        for index, (name, profile, api_key) in enumerate(providers):
+            try:
+                model = self._provider_model_for_profile(
+                    name,
+                    profile,
+                    self.config.active_provider,
                     self.session.model,
-                    topic,
-                    self.language,
-                    "beginner",
-                    self.config.provider.timeout,
-                ),
-                name="generate-learning-course",
-                group="learning",
-                exit_on_error=False,
-            )
-            draft = await worker.wait()
+                )
+            except ValueError as error:
+                last_failure = error
+                continue
+            failure: BaseException | None = None
+            try:
+                worker = self.run_worker(
+                    generate_course(
+                        profile.base_url,
+                        api_key,
+                        model,
+                        topic,
+                        self.language,
+                        "beginner",
+                        profile.timeout,
+                    ),
+                    name="generate-learning-course",
+                    group="learning",
+                    exit_on_error=False,
+                )
+                draft = await worker.wait()
+            except WorkerFailed as error:
+                failure = error.error
+            except (httpx.HTTPError, KeyError, RuntimeError, ValueError) as error:
+                failure = error
+
+            if failure is not None:
+                if index + 1 < len(providers) and isinstance(
+                    failure,
+                    (httpx.HTTPError, KeyError, RuntimeError, ValueError),
+                ):
+                    next_name = providers[index + 1][0]
+                    self.notify(
+                        f"Provider {name} failed ({type(failure).__name__}); "
+                        f"trying {next_name}.",
+                        severity="warning",
+                        markup=False,
+                    )
+                    last_failure = failure
+                    continue
+                detail = redact_secrets(str(failure), [api_key])
+                self.notify(f"Could not generate course: {detail}", severity="error", markup=False)
+                return
+
+            selected_provider = name
+            selected_model = model
+            selected_key = api_key
+            break
+
+        if draft is None:
+            if last_failure is not None:
+                detail = str(last_failure)
+                for _, _, api_key in providers:
+                    detail = redact_secrets(detail, [api_key])
+                self.notify(
+                    f"Could not generate course: {detail}",
+                    severity="error",
+                    markup=False,
+                )
+            return
+        try:
+            if selected_provider != self.config.active_provider:
+                self.notify(
+                    f"Switched to backup provider: {selected_provider}",
+                    severity="warning",
+                    markup=False,
+                )
+                self._activate_provider_fallback(selected_provider, selected_model)
             course = self.learning.create_course_curriculum(draft)
             lessons = self.learning.lessons(course.id)
             if not lessons:
                 raise RuntimeError("Generated course was saved without any lessons")
-        except WorkerFailed as error:
-            detail = redact_secrets(str(error.error), [self._provider_api_key()])
-            self.notify(f"Could not generate course: {detail}", severity="error", markup=False)
-            return
-        except (httpx.HTTPError, KeyError, RuntimeError, ValueError, sqlite3.Error) as error:
-            detail = redact_secrets(str(error), [self._provider_api_key()])
+        except (KeyError, RuntimeError, ValueError, sqlite3.Error) as error:
+            detail = redact_secrets(str(error), [selected_key])
             self.notify(f"Could not generate course: {detail}", severity="error", markup=False)
             return
         self._select_lesson(lessons[0].id)

@@ -32,6 +32,22 @@ cargo build --release
 ./target/release/fanger-academy
 ```
 
+## Optional Python coding assistant
+
+The repository also includes a separate Python terminal assistant. Install and
+run it with:
+
+```sh
+pkg install python
+python -m venv .venv
+. .venv/bin/activate
+pip install -e .
+python -m fanger
+```
+
+Its project-file change checks run outside the UI event loop, with a slower
+polling interval to reduce load on mobile devices.
+
 The data and configuration locations follow Rust `dirs` resolution. On Termux these normally resolve under `~/.local/share/fanger-academy`, `~/.config/fanger-academy`, and the Termux home directory.
 
 No storage permission or `termux-storage-setup` is required for normal application operation. If you later choose to export the database or use shared Android storage, run:

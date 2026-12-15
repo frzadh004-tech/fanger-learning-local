@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from pathlib import Path
 from collections.abc import Iterable
-import os
 
 from textual.widgets import DirectoryTree
 
@@ -19,10 +20,11 @@ class ProjectTree(DirectoryTree):
         self.show_root = False
         self.ignore = ProjectIgnore(root)
         self._snapshot: dict[str, tuple[int, int]] = {}
+        self._snapshot_check_running = False
 
-    def on_mount(self) -> None:
-        self._snapshot = self._capture_snapshot()
-        self.set_interval(3.0, self._refresh_if_changed)
+    async def on_mount(self) -> None:
+        self._snapshot = await asyncio.to_thread(self._capture_snapshot)
+        self.set_interval(10.0, self._refresh_if_changed)
 
     def _capture_snapshot(self) -> dict[str, tuple[int, int]]:
         snapshot: dict[str, tuple[int, int]] = {}
@@ -62,10 +64,16 @@ class ProjectTree(DirectoryTree):
         return snapshot
 
     async def _refresh_if_changed(self) -> None:
-        snapshot = self._capture_snapshot()
-        if snapshot != self._snapshot:
-            self._snapshot = snapshot
-            await self.reload()
+        if self._snapshot_check_running:
+            return
+        self._snapshot_check_running = True
+        try:
+            snapshot = await asyncio.to_thread(self._capture_snapshot)
+            if snapshot != self._snapshot:
+                self._snapshot = snapshot
+                await self.reload()
+        finally:
+            self._snapshot_check_running = False
 
     def filter_paths(self, paths: Iterable[Path]) -> Iterable[Path]:
         """Hide Git internals, hidden directories, secrets, and ignored paths."""

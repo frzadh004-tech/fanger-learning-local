@@ -275,6 +275,14 @@ presets such as Ollama (`http://localhost:11434/v1`) and LM Studio
 (`http://localhost:1234/v1`) may omit an API-key environment variable.
 Remote endpoints require HTTPS.
 
+In the Python assistant's Provider Marketplace, connect to the same service
+more than once to add multiple keys or API bases. Each connection gets its own
+profile name (for example, `Groq`, `Groq-2`); edit the name to distinguish
+custom endpoints. During chat or course generation, Fanger tries the active
+profile first and then the other configured profiles when a request fails
+before returning a response. A chat profile that starts streaming a response
+is not retried after a disconnect, to avoid duplicating partial answers.
+
 The TOML config holds provider names, API base URLs, optional environment-
 variable names, model lists, and settings, but never a key value. Saved API
 keys are stored separately in `~/.config/fanger/credentials.toml` as plaintext
