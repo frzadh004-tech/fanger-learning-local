@@ -282,6 +282,12 @@ custom endpoints. During chat or course generation, Fanger tries the active
 profile first and then the other configured profiles when a request fails
 before returning a response. A chat profile that starts streaming a response
 is not retried after a disconnect, to avoid duplicating partial answers.
+Choose **Add provider** in the Marketplace to enter a custom profile name,
+OpenAI-compatible API Base, API key, and model. Keep the provider names
+distinct, then use **Test connection** to discover that profile's available
+models. Failover order is the active profile first, followed by the other
+configured profiles in the order they were added; a backup uses its saved
+default model (or its first discovered model), not the active provider's model.
 
 The TOML config holds provider names, API base URLs, optional environment-
 variable names, model lists, and settings, but never a key value. Saved API

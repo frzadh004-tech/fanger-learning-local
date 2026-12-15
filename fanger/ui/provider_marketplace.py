@@ -105,6 +105,7 @@ class ProviderMarketplaceScreen(ModalScreen[str | None]):
                 yield Static("Select a provider", id="marketplace-detail", markup=False)
             with Horizontal(id="marketplace-actions"):
                 yield Button("Connect", id="marketplace-connect", variant="primary")
+                yield Button("Add provider", id="marketplace-add-custom")
                 yield Button("Website", id="marketplace-website")
                 yield Button("Registration", id="marketplace-registration")
                 yield Button("API key", id="marketplace-key")
@@ -192,6 +193,8 @@ class ProviderMarketplaceScreen(ModalScreen[str | None]):
             return
         if button_id == "marketplace-connect":
             self.dismiss(provider.id)
+        elif button_id == "marketplace-add-custom":
+            self.dismiss("add-custom")
         elif button_id == "marketplace-website":
             self._open_link(provider.website)
         elif button_id == "marketplace-registration":

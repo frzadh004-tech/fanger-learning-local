@@ -1657,6 +1657,25 @@ class FangerApp(App[None]):
     def _provider_marketplace_selected(self, provider_id: str | None) -> None:
         if not provider_id:
             return
+        if provider_id == "add-custom":
+            profile_name = "Custom"
+            suffix = 2
+            while profile_name in self.config.providers:
+                profile_name = f"Custom-{suffix}"
+                suffix += 1
+            self.push_screen(
+                ProviderSetupScreen(
+                    self.language,
+                    name=profile_name,
+                    base_url="https://",
+                    api_key_env="",
+                    preset="custom",
+                    models=[],
+                    selected_model="",
+                ),
+                self._provider_setup_submitted,
+            )
+            return
         listing = find_provider(provider_id)
         if listing is None:
             self.notify("Provider is unavailable in the marketplace", severity="error")

@@ -1636,6 +1636,58 @@ def test_provider_marketplace_uses_new_profile_for_an_existing_provider(
     asyncio.run(run())
 
 
+def test_provider_marketplace_add_custom_saves_key_base_and_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import fanger.app as app_module
+    from fanger.app import FangerApp
+    from fanger.ui.selection import SelectionPalette
+
+    async def fake_probe(base_url: str, api_key: str, timeout: int) -> ProviderProbe:
+        assert base_url == "https://custom.example.test/v1"
+        assert api_key == "custom-test-key"
+        assert timeout == 60
+        return ProviderProbe(("custom-model",), True)
+
+    monkeypatch.setattr(app_module, "probe_provider", fake_probe)
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+    app.credentials = CredentialStore(tmp_path / "credentials.toml")
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._open_provider_marketplace()
+            await pilot.pause()
+            await pilot.click("#marketplace-add-custom")
+            await pilot.pause()
+            setup = app.screen
+            setup.query_one("#provider-name").value = "custom-backup"
+            setup.query_one("#provider-base-url").value = "https://custom.example.test/v1"
+            setup.query_one("#provider-api-key").value = "custom-test-key"
+            setup._submit("save")
+            for _ in range(20):
+                await pilot.pause()
+                if isinstance(app.screen, SelectionPalette):
+                    break
+            assert isinstance(app.screen, SelectionPalette)
+            await pilot.press("enter")
+            for _ in range(20):
+                await pilot.pause()
+                if app.config.active_provider == "custom-backup":
+                    break
+            assert app.config.active_provider == "custom-backup"
+            assert app.config.provider.base_url == "https://custom.example.test/v1"
+            assert app.config.provider.default_model == "custom-model"
+            assert app.credentials.get("custom-backup") == "custom-test-key"
+
+    asyncio.run(run())
+
+
 def test_chat_automatically_fails_over_to_another_provider_profile(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
