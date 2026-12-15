@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Input, OptionList
@@ -14,6 +15,12 @@ from fanger.i18n import t
 
 class CommandPalette(ModalScreen[str | None]):
     """Search and select a command using keyboard or touch."""
+
+    BINDINGS = [
+        Binding("tab", "move_to_options", "Move to results", priority=True),
+        Binding("down", "next_option", "Next result", priority=True),
+        Binding("up", "previous_option", "Previous result", priority=True),
+    ]
 
     def __init__(self, language: str) -> None:
         super().__init__()
@@ -38,6 +45,31 @@ class CommandPalette(ModalScreen[str | None]):
         options = self.query_one("#palette-options", OptionList)
         if options.highlighted is not None:
             self.dismiss(options.get_option_at_index(options.highlighted).id)
+
+    def action_move_to_options(self) -> None:
+        """Move keyboard focus from search to the filtered list."""
+        options = self.query_one("#palette-options", OptionList)
+        if options.option_count:
+            options.highlighted = (options.highlighted or 0) + 1
+            if options.highlighted >= options.option_count:
+                options.highlighted = 0
+        options.focus()
+
+    def action_next_option(self) -> None:
+        """Move to the next command without leaving the options list."""
+        options = self.query_one("#palette-options", OptionList)
+        if options.option_count:
+            options.highlighted = (
+                (options.highlighted or 0) + 1
+            ) % options.option_count
+
+    def action_previous_option(self) -> None:
+        """Move to the previous command without leaving the options list."""
+        options = self.query_one("#palette-options", OptionList)
+        if options.option_count:
+            options.highlighted = (
+                (options.highlighted or 0) - 1
+            ) % options.option_count
 
     def refresh_options(self, query: str) -> None:
         """Replace palette rows with localized, fuzzy-matched commands."""

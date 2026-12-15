@@ -53,9 +53,14 @@ pub async fn send_chat_async(
     provider: &ProviderConfig,
     messages: &[ChatMessage],
 ) -> Result<reqwest::Response, String> {
-    let client = reqwest::Client::builder()
+    let mut client_builder = reqwest::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(provider.timeout_seconds))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(provider.timeout_seconds));
+    if let Some((host, addresses)) = super::providers::remote_provider_dns_pin(provider)? {
+        client_builder = client_builder.resolve_to_addrs(&host, &addresses);
+    }
+    let client = client_builder
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))?;
     let mut request = client.post(format!(
@@ -82,9 +87,14 @@ pub fn send_chat_blocking(
     provider: &ProviderConfig,
     messages: &[ChatMessage],
 ) -> Result<Response, String> {
-    let client = Client::builder()
+    let mut client_builder = Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(provider.timeout_seconds))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(provider.timeout_seconds));
+    if let Some((host, addresses)) = super::providers::remote_provider_dns_pin(provider)? {
+        client_builder = client_builder.resolve_to_addrs(&host, &addresses);
+    }
+    let client = client_builder
         .build()
         .map_err(|e| format!("Could not create HTTP client: {e}"))?;
     let mut request = client.post(format!(
@@ -344,6 +354,48 @@ mod tests {
         }];
         let response = send_chat_blocking(&provider, &messages).unwrap();
         assert_eq!(response.status().as_u16(), 200);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn chat_client_does_not_follow_provider_redirects() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        let destination = TcpListener::bind("127.0.0.1:0").unwrap();
+        destination.set_nonblocking(true).unwrap();
+        let destination_address = destination.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = stream.read(&mut buffer).unwrap();
+            let response = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{destination_address}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        let provider = super::super::providers::ProviderConfig {
+            base_url: format!("http://{address}/v1"),
+            model: "mock-model".into(),
+            ..super::super::providers::ProviderConfig::default()
+        };
+        let messages = vec![ChatMessage {
+            role: "user".into(),
+            content: "Hello".into(),
+            status: MessageStatus::Complete,
+        }];
+
+        let response = send_chat_blocking(&provider, &messages).unwrap();
+
+        assert_eq!(response.status().as_u16(), 302);
+        assert!(matches!(
+            destination.accept(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
         server.join().unwrap();
     }
 

@@ -31,7 +31,7 @@ impl Screen {
             Screen::Examinations => "Examinations",
             Screen::Statistics => "Learning Statistics",
             Screen::Settings => "Settings",
-            Screen::Providers => "AI & Models",
+            Screen::Providers => "FANGER AI HUB",
             Screen::Help => "Help Center",
         }
     }

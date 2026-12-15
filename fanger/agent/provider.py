@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import asyncio
 import json
 import random
@@ -21,6 +22,14 @@ class ToolCall:
     id: str
     name: str
     arguments: str
+
+
+def running_under_proxychains() -> bool:
+    """Detect ProxyChains so HTTP clients do not apply an extra environment proxy."""
+    preloaded = os.environ.get("LD_PRELOAD", "")
+    if "proxychains" in preloaded.casefold():
+        return True
+    return bool(os.environ.get("PROXYCHAINS_CONF_FILE"))
 
 
 @dataclass(frozen=True)
@@ -66,7 +75,11 @@ async def stream_events(
     if tools:
         payload["tools"] = tools
     for attempt in range(4):
-        async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            transport=transport,
+            trust_env=not running_under_proxychains(),
+        ) as client:
             async with client.stream(
                 "POST",
                 url,
@@ -162,7 +175,11 @@ async def probe_provider(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> ProviderProbe:
     """Query the provider's model endpoint and read advertised tool support."""
-    async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        transport=transport,
+        trust_env=not running_under_proxychains(),
+    ) as client:
         response = await client.get(
             f"{base_url.rstrip('/')}/models",
             headers={"Authorization": f"Bearer {api_key}"} if api_key else {},

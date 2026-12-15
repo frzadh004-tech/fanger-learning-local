@@ -7,6 +7,7 @@ import re
 
 import httpx
 
+from fanger.agent.provider import running_under_proxychains
 from fanger.storage.learning import PACKAGE_NAME, CourseDraft, LessonDraft, QuizDraft
 
 
@@ -107,7 +108,11 @@ Do not claim to have installed or run anything. Do not generate harmful code."""
         "max_tokens": 8000,
         "response_format": {"type": "json_object"},
     }
-    async with httpx.AsyncClient(timeout=timeout, transport=transport) as client:
+    async with httpx.AsyncClient(
+        timeout=timeout,
+        transport=transport,
+        trust_env=not running_under_proxychains(),
+    ) as client:
         response = await client.post(
             f"{base_url.rstrip('/')}/chat/completions",
             headers=headers,

@@ -62,6 +62,7 @@ from fanger.ui.message_view import MessageView
 from fanger.ui.palette import CommandPalette
 from fanger.ui.permission_dialog import PermissionDialog
 from fanger.ui.provider_setup import ProviderSetupScreen
+from fanger.ui.provider_marketplace import ProviderMarketplaceScreen, find_provider
 from fanger.ui.prompt_input import PromptInput, PromptSubmitted
 from fanger.ui.session import SessionView
 from fanger.ui.session_palette import SessionPalette
@@ -137,8 +138,12 @@ class FangerApp(App[None]):
         Binding("ctrl+t", "toggle_tree", "File tree", priority=True),
         Binding("ctrl+c", "quit_twice", "Quit", priority=True),
         Binding("escape", "cancel_or_back", "Cancel / Back", priority=True),
-        Binding("tab", "toggle_mode", "Toggle mode", priority=True),
+        Binding("tab", "toggle_mode", "Toggle mode", priority=False),
         Binding("ctrl+s", "save_file", "Save file", priority=True),
+        Binding("n", "new_project_file", "New file", priority=False),
+        Binding("shift+n", "new_project_directory", "New folder", priority=False),
+        Binding("r", "rename_project_entry", "Rename", priority=False),
+        Binding("delete", "delete_project_entry", "Delete", priority=False),
     ]
 
     def __init__(
@@ -624,11 +629,126 @@ class FangerApp(App[None]):
         if path is None or viewer.read_only:
             return
         before = getattr(file_screen, "saved_content", "")
-        path.write_text(viewer.text, encoding="utf-8")
+        try:
+            path.write_text(viewer.text, encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            self.notify(f"Could not save {path.name}: {error}", severity="error")
+            return
         self.edit_history.record(AcceptedEdit(path, before, viewer.text))
         file_screen.saved_content = viewer.text
-        viewer.read_only = True
         self.notify(f"Saved {path.name}")
+        asyncio.create_task(self._refresh_project_tree())
+
+    def _selected_project_path(self) -> Path:
+        tree = self.query_one("#file-tree", ProjectTree)
+        node = tree.cursor_node
+        if node is not None and node.data is not None:
+            selected = node.data.path.resolve()
+            if selected.is_relative_to(self.project_root):
+                return selected
+        return self.project_root
+
+    def _project_action_base(self) -> Path:
+        selected = self._selected_project_path()
+        if selected == self.project_root:
+            return self.project_root
+        return selected if selected.is_dir() else selected.parent
+
+    def action_new_project_file(self) -> None:
+        if not isinstance(self.focused, ProjectTree) or self.session.agent != "build" or self.mode == "plan":
+            return
+        base = self._project_action_base()
+        self.push_screen(InputModal("New file name"), lambda name: asyncio.create_task(self._create_project_file(base, name)))
+
+    def action_new_project_directory(self) -> None:
+        if not isinstance(self.focused, ProjectTree) or self.session.agent != "build" or self.mode == "plan":
+            return
+        base = self._project_action_base()
+        self.push_screen(InputModal("New folder name"), lambda name: asyncio.create_task(self._create_project_directory(base, name)))
+
+    def action_rename_project_entry(self) -> None:
+        if not isinstance(self.focused, ProjectTree) or self.session.agent != "build" or self.mode == "plan":
+            return
+        selected = self._selected_project_path()
+        if selected == self.project_root:
+            return
+        self.push_screen(
+            InputModal("Rename", selected.name),
+            lambda name: asyncio.create_task(self._rename_project_entry(selected, name)),
+        )
+
+    def action_delete_project_entry(self) -> None:
+        if not isinstance(self.focused, ProjectTree) or self.session.agent != "build" or self.mode == "plan":
+            return
+        selected = self._selected_project_path()
+        if selected == self.project_root:
+            return
+        self.push_screen(
+            ConfirmModal(f"Delete {selected.name}?"),
+            lambda confirmed: asyncio.create_task(self._delete_project_entry(selected, confirmed)),
+        )
+
+    async def _refresh_project_tree(self) -> None:
+        tree = self.query_one("#file-tree", ProjectTree)
+        await tree.reload()
+
+    async def _create_project_file(self, base: Path, name: str | None) -> None:
+        if not name:
+            return
+        target = (base / name.strip()).resolve()
+        try:
+            if not target.is_relative_to(self.project_root):
+                raise ValueError("File must stay inside the project")
+            if target.exists():
+                raise FileExistsError("That file or folder already exists")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.touch()
+            await self._refresh_project_tree()
+            self.notify(f"Created {target.relative_to(self.project_root)}")
+        except (OSError, ValueError, FileExistsError) as error:
+            self.notify(f"Could not create file: {error}", severity="error")
+
+    async def _create_project_directory(self, base: Path, name: str | None) -> None:
+        if not name:
+            return
+        target = (base / name.strip()).resolve()
+        try:
+            if not target.is_relative_to(self.project_root):
+                raise ValueError("Folder must stay inside the project")
+            target.mkdir(parents=False, exist_ok=False)
+            await self._refresh_project_tree()
+            self.notify(f"Created {target.relative_to(self.project_root)}")
+        except (OSError, ValueError, FileExistsError) as error:
+            self.notify(f"Could not create folder: {error}", severity="error")
+
+    async def _rename_project_entry(self, selected: Path, name: str | None) -> None:
+        if not name:
+            return
+        target = (selected.parent / name.strip()).resolve()
+        try:
+            if not target.is_relative_to(self.project_root):
+                raise ValueError("Name must stay inside the project")
+            if target.exists():
+                raise FileExistsError("That file or folder already exists")
+            selected.rename(target)
+            await self._refresh_project_tree()
+            self.notify(f"Renamed to {target.relative_to(self.project_root)}")
+        except (OSError, ValueError, FileExistsError) as error:
+            self.notify(f"Could not rename: {error}", severity="error")
+
+    async def _delete_project_entry(self, selected: Path, confirmed: bool | None) -> None:
+        if not confirmed:
+            return
+        try:
+            if selected.is_dir():
+                import shutil
+                shutil.rmtree(selected)
+            else:
+                selected.unlink()
+            await self._refresh_project_tree()
+            self.notify(f"Deleted {selected.name}")
+        except (OSError, ValueError) as error:
+            self.notify(f"Could not delete: {error}", severity="error")
 
     async def on_prompt_submitted(self, event: PromptSubmitted) -> None:
         """Handle prompts from both home and session editors."""
@@ -1131,6 +1251,7 @@ class FangerApp(App[None]):
             "models": lambda: self._choose_model(),
             "provider": lambda: self._configure_provider() if argument.strip().lower() == "setup" else self._switch_provider(argument),
             "settings": self._configure_settings,
+            "marketplace": self._open_provider_marketplace,
             "agent": lambda: self._switch_agent(argument),
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
@@ -1181,6 +1302,7 @@ class FangerApp(App[None]):
             "model": self._choose_model,
             "provider": self._configure_provider,
             "configure-provider": self._configure_settings,
+            "marketplace": self._open_provider_marketplace,
             "agent": lambda: self._switch_agent(""),
             "probe": lambda: asyncio.create_task(self._probe_provider()),
             "courses": self._choose_course,
@@ -1394,6 +1516,59 @@ class FangerApp(App[None]):
                 active_source=self._provider_key_source(profile),
                 models=profile.models or self.config.models,
                 selected_model=profile.default_model or self.session.model,
+            ),
+            self._provider_setup_submitted,
+        )
+
+    def _open_provider_marketplace(self) -> None:
+        self.push_screen(
+            ProviderMarketplaceScreen(self.language),
+            self._provider_marketplace_selected,
+        )
+
+    def _provider_marketplace_selected(self, provider_id: str | None) -> None:
+        if not provider_id:
+            return
+        listing = find_provider(provider_id)
+        if listing is None:
+            self.notify("Provider is unavailable in the marketplace", severity="error")
+            return
+        preset = {
+            "openai": "openai",
+            "freemodel": "freemodel",
+            "gemini": "custom",
+            "groq": "custom",
+            "nvidia": "custom",
+            "cerebras": "custom",
+            "mistral": "custom",
+            "deepseek": "custom",
+            "together": "custom",
+            "fireworks": "custom",
+            "deepinfra": "custom",
+            "huggingface": "custom",
+            "sambanova": "custom",
+            "siliconflow": "custom",
+            "moonshot": "custom",
+            "ollama": "ollama",
+            "lmstudio": "lmstudio",
+            "llamacpp": "llamacpp",
+        }.get(provider_id, "custom")
+        saved_key_last4 = self.credentials.last_four(listing.name)
+        self.push_screen(
+            ProviderSetupScreen(
+                self.language,
+                name=listing.name,
+                base_url=listing.base_url,
+                api_key_env="",
+                preset=preset,
+                saved_key_last4=saved_key_last4,
+                active_source=self.credentials.resolve_source(
+                    self.credentials,
+                    listing.name,
+                    "",
+                )[1],
+                models=[],
+                selected_model="",
             ),
             self._provider_setup_submitted,
         )
@@ -2483,6 +2658,7 @@ class FangerApp(App[None]):
                 t("settings.save", self.language),
                 t("settings.cancel", self.language),
                 t("settings.provider", self.language),
+                t("settings.marketplace", self.language),
             ),
             self._settings_submitted,
         )
@@ -2493,6 +2669,8 @@ class FangerApp(App[None]):
         action, value = result
         if action == "provider":
             self._configure_provider()
+        elif action == "marketplace":
+            self._open_provider_marketplace()
         elif action == "agent":
             self._switch_agent(value)
 
@@ -2773,7 +2951,8 @@ class FangerApp(App[None]):
             if len(content.encode()) > 1_000_000:
                 self.notify("File is too large to display", severity="warning")
                 return
-            self.push_screen(FileViewerScreen(path, content))
+            editable = self.session.agent == "build" and self.mode != "plan"
+            self.push_screen(FileViewerScreen(path, content, editable=editable))
         except (OSError, UnicodeError) as error:
             self.notify(f"Unable to read file: {error}", severity="error")
 
@@ -2827,23 +3006,26 @@ class ConfirmModal(ModalScreen[bool]):
 class FileViewerScreen(ModalScreen[None]):
     """Read-only file viewer modal."""
 
-    def __init__(self, path: Path, content: str) -> None:
+    def __init__(self, path: Path, content: str, *, editable: bool = False) -> None:
         super().__init__()
         self.path = path
         self.content = content
         self.saved_content = content
+        self.editable = editable
 
     def compose(self) -> ComposeResult:
+        label = t("file.edit") if self.editable else t("file.viewer")
         with Vertical(id="viewer-box"):
-            yield Static(f"{self.path}  ·  {t('file.viewer')}", id="file-title")
-            yield TextArea(self.content, read_only=True, show_line_numbers=True, id="file-content")
+            yield Static(f"{self.path}  ·  {label}", id="file-title")
+            yield TextArea(self.content, read_only=not self.editable, show_line_numbers=True, id="file-content")
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         """Mark unsaved changes in the viewer heading."""
         if event.text_area.id == "file-content":
             suffix = t("file.unsaved", self.app.language) if event.text_area.text != self.saved_content else ""
+            label = t("file.edit", self.app.language) if self.editable else t("file.viewer", self.app.language)
             self.query_one("#file-title", Static).update(
-                f"{self.path}  ·  {t('file.viewer', self.app.language)}{suffix}"
+                f"{self.path}  ·  {label}{suffix}"
             )
 
 

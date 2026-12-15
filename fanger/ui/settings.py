@@ -21,6 +21,7 @@ class SettingsScreen(ModalScreen[tuple[str, str] | None]):
         save_label: str,
         cancel_label: str,
         provider_label: str,
+        marketplace_label: str = "Provider Marketplace",
     ) -> None:
         super().__init__()
         self.title = title
@@ -30,6 +31,7 @@ class SettingsScreen(ModalScreen[tuple[str, str] | None]):
         self.save_label = save_label
         self.cancel_label = cancel_label
         self.provider_label = provider_label
+        self.marketplace_label = marketplace_label
 
     def compose(self) -> ComposeResult:
         with Vertical(id="settings-box"):
@@ -43,6 +45,7 @@ class SettingsScreen(ModalScreen[tuple[str, str] | None]):
                 yield Button(self.save_label, id="settings-save", variant="primary")
                 yield Button(self.cancel_label, id="settings-cancel")
             yield Button(self.provider_label, id="settings-provider")
+            yield Button(self.marketplace_label, id="settings-marketplace")
 
     def on_mount(self) -> None:
         options = self.query_one("#settings-agent-options", OptionList)
@@ -56,6 +59,8 @@ class SettingsScreen(ModalScreen[tuple[str, str] | None]):
             self.dismiss(None)
         elif event.button.id == "settings-provider":
             self.dismiss(("provider", ""))
+        elif event.button.id == "settings-marketplace":
+            self.dismiss(("marketplace", ""))
         elif event.button.id == "settings-save":
             options = self.query_one("#settings-agent-options", OptionList)
             if options.highlighted is not None:

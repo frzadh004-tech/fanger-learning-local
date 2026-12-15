@@ -10,7 +10,7 @@ cargo run
 
 ## Keyboard shortcuts
 
-- `Ctrl+K` / `Ctrl+P` — command palette
+- `Ctrl+K` / `Ctrl+P` — command palette; `Tab`/`BackTab` moves the highlighted menu item and arrows move through lists
 - `Ctrl+F` — search the catalog (`Tutor` searches conversations)
 - `Ctrl+L` — resume the most recent unfinished lesson
 - `T` / `Ctrl+T` — AI Assistant
@@ -19,7 +19,7 @@ cargo run
 - `?` — keyboard shortcuts
 - `Esc` — close an overlay, stop generation, or return to Dashboard
 - `Q` / `Ctrl+C` — quit
-- `P` — AI & Models (from the AI Assistant use `Alt+P`)
+- `P` — FANGER AI HUB (from the AI Assistant use `Alt+P`)
 - `H` / `?` — Help Center
 - `Alt+N`, `Alt+R`, `Alt+X`, `Alt+C` — new, rename, delete, or clear a conversation
 
@@ -109,11 +109,32 @@ original stores:
   API for a consistent online backup; copying only the main file while WAL is
   active may omit recent data.
 
+## FANGER AI HUB
+
+Open the Hub with `P` or from Settings → AI & Models. It opens **My Providers**;
+press `M` to browse the built-in provider marketplace. Search with `/`, cycle
+the All/Free/Paid/Trial/Local filters with `F`, move with the arrow keys, and
+press `Enter` for setup details. `W`, `R`, `K`, and `D` open the catalog's
+official website, registration page, API-key page, or documentation when a
+verified link is available. `A` starts connecting a supported provider using
+the existing account editor.
+
+The catalog is descriptive metadata, not a live availability or quota feed.
+Free/trial access can change; check the provider's current terms and model
+pricing. Providers whose protocol is not supported by the current runtime are
+listed but cannot be connected from the marketplace yet. Smart routing,
+interactive fallback selection, cross-provider automatic switching, token/cost
+analytics, quota reporting, and protocol adapters beyond OpenAI-compatible
+Chat Completions are not implemented in this milestone.
+
 ## AI provider profiles
 
 The Rust app supports multiple named OpenAI-compatible provider profiles. On
-the **AI & Models** screen, press `A` to add or `E` to edit a profile; enter
-any valid HTTP(S) API base URL, a display name, and (when needed) an API key.
+the Hub's **My Providers** view, press `A` to add or `E` to edit a profile; enter
+a display name and API base URL. Remote accounts require HTTPS and reject
+localhost/private IP endpoints; local profiles accept localhost/private-network
+hosts while link-local metadata addresses are blocked. Redirects are disabled
+for API requests.
 Press `Ctrl+M` in the editor to request `/models`; select a returned model with
 the arrow keys and Enter, or type a model ID manually for providers that do
 not expose model discovery. Saving stores each profile and its discovered
@@ -121,7 +142,10 @@ model list, so endpoint, key and model remain associated with that profile.
 API keys are stored in the OS keyring, not in `providers.toml`. Re-enter a key
 to replace it; leave the masked field blank to keep the stored key. Use `D` on
 the provider list to activate a profile and switch between saved configurations.
-For local endpoints, the key is optional; if supplied, it is used.
+`B` duplicates a profile as a separate account but never copies its API key or
+connection-health state. For local endpoints, the key is optional; if supplied, it is used. Custom
+headers cannot contain authorization, cookie, token, API-key, or secret headers;
+do not place secrets in custom header values.
 
 The separate Python coding assistant already supports named endpoint profiles,
 arbitrary compatible base URLs, model discovery/selection, and per-profile
@@ -332,12 +356,19 @@ Remote MCP servers, plugins, browser automation, web search/fetch, unrestricted
 host code execution, and autonomous subagents are not enabled. The Python lab
 is a bounded educational environment and does not provide a general shell.
 
-Useful Python assistant shortcuts: `Ctrl+P` opens commands, `Ctrl+N` starts a
+Running `python -m fanger` with ProxyChains: the app ignores environment HTTP
+proxy variables when ProxyChains is detected, avoiding a duplicate proxy hop. The
+project file tree refreshes every three seconds and skips virtualenv, Git, build,
+cache and dependency directories. If Provider network requests remain slow, the
+proxy at `127.0.0.1:12334` or your ProxyChains chain should be checked separately.
+
+Useful Python assistant shortcuts: `Ctrl+P` opens commands, `/marketplace` or
+**Settings → Provider Marketplace** opens the provider catalog, `Ctrl+N` starts a
 session, `Ctrl+R` searches prompt history, `Ctrl+A` cycles agents, `Ctrl+B`
-toggles context, `Ctrl+T` toggles the Build file tree, `Tab` toggles Build/Plan
-or completes a slash command, `Ctrl+J` inserts a newline, and `Esc` cancels
-generation or closes a dialog. Slash commands include `/new`,
-`/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`,
+toggles context, `Ctrl+T` toggles the Build file tree, `Tab` moves through search
+results and `BackTab` moves backward, `N`/`Shift+N` create a file/folder in the
+focused tree, `R` renames an entry, `Delete` removes an entry, `Ctrl+S` saves an
+open file, `Ctrl+J` inserts a newline, and `Esc` cancels generation or closes a dialog. Slash commands include `/new`,`/sessions`, `/models`, `/provider`, `/probe`, `/agent`, `/courses`,
 `/course build`, `/course workspace`, `/course outline`, `/lessons`, `/lesson`,
 `/progress`, `/assess`, `/stage`, `/quiz`, `/review`,
 `/plan`, `/study`, `/budget`, `/export`, `/analyze`, `/review-ui`, `/theme`,

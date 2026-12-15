@@ -25,7 +25,7 @@ pub fn render(
             .split(area)
     };
     let list_block = Block::default()
-        .title(" AI Providers ")
+        .title(" FANGER AI HUB · My Providers / API Accounts ")
         .borders(Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Plain)
         .border_style(Style::default().fg(theme::palette().border));
@@ -127,7 +127,7 @@ pub fn render(
     detail_lines.extend([
         Line::from(Span::styled(status, theme::accent())),
         Line::from(""),
-        Line::from("A Add  E Edit  T Test connection"),
+        Line::from("M Marketplace  A Add  E Edit  T Test connection"),
         Line::from("Ctrl+M in editor lists/selects models"),
         Line::from("D Activate  I Enable / disable"),
         Line::from("B Duplicate  R Delete  S Save"),

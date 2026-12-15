@@ -40,7 +40,7 @@ pub fn articles() -> Vec<Article> {
         Article {
             category: "AI Assistant",
             title: "Create a provider",
-            body: "Open Settings → AI & Models (or press P outside the chat), choose A, and complete the provider form. Configure a name, Local or Remote type, base URL, model ID, limits, and timeout. Press T on the Type field to switch provider kind; API keys are masked and saved in the system keyring.",
+            body: "Open FANGER AI HUB with P (or Alt+P in Tutor). Press M for Marketplace, search with /, and press A to start connecting a supported catalog entry. In My Providers, choose A to enter a custom profile or E to edit one. Configure a name, Local or Remote type, base URL, model ID, limits, and timeout. API keys are masked and saved in the system keyring.",
         },
         Article {
             category: "AI Assistant",
@@ -55,7 +55,7 @@ pub fn articles() -> Vec<Article> {
         Article {
             category: "AI Assistant",
             title: "Add a local model",
-            body: "Open AI Providers and choose Add Provider. llama.cpp example: http://127.0.0.1:8080/v1. Ollama may expose http://127.0.0.1:11434/v1 on compatible versions. Enter the exact model identifier shown by your server.",
+            body: "Open FANGER AI HUB → Marketplace, choose Ollama or llama.cpp, and press A. Enter the exact model identifier shown by your local server. Example endpoints: http://127.0.0.1:8080/v1 for llama.cpp and http://127.0.0.1:11434/v1 for compatible Ollama versions.",
         },
         Article {
             category: "AI Assistant",

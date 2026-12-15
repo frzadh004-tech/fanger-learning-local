@@ -7,6 +7,7 @@ use crate::{
             send_chat_async,
         },
         conversations::{Conversation, ConversationStore},
+        hub::{MarketplaceFilter, filtered_catalog},
         providers::{
             ProviderConfig, ProviderStore, discover_models, test_chat_completion, test_connection,
         },
@@ -35,6 +36,7 @@ use ratatui::{
 };
 use std::{
     io,
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -102,7 +104,7 @@ fn sidebar_entries() -> &'static [SidebarEntry] {
         Group("PREFERENCES"),
         Item {
             screen: Screen::Providers,
-            label: "AI Providers",
+            label: "FANGER AI HUB",
         },
         Item {
             screen: Screen::Settings,
@@ -135,7 +137,7 @@ const PALETTE_COMMANDS: [&str; 13] = [
     "Review Queue",
     "Examinations",
     "Learning Statistics",
-    "AI Providers",
+    "FANGER AI HUB",
     "Settings",
     "Help & Shortcuts",
 ];
@@ -155,6 +157,19 @@ pub(crate) enum ChatEvent {
     Interrupted {
         conversation_id: String,
         reason: String,
+    },
+}
+
+enum ProviderOperationEvent {
+    Models {
+        profile_id: String,
+        base_url: String,
+        result: Result<Vec<String>, String>,
+    },
+    ConnectionTest {
+        profile_id: String,
+        elapsed_ms: u128,
+        result: String,
     },
 }
 
@@ -272,8 +287,16 @@ pub struct App {
     pub provider_store: ProviderStore,
     pub provider_load_error: Option<String>,
     pub provider_selected: usize,
+    pub provider_marketplace_active: bool,
+    pub marketplace_selected: usize,
+    pub marketplace_filter: MarketplaceFilter,
+    pub marketplace_search: String,
+    pub marketplace_search_active: bool,
+    pub marketplace_detail_open: bool,
     pub provider_list_rect: Rect,
     pub provider_status: String,
+    provider_operation_pending: bool,
+    provider_events_rx: Option<Receiver<ProviderOperationEvent>>,
     pub help_search: String,
     pub help_selected: usize,
     pub help_scroll: u16,
@@ -390,10 +413,18 @@ impl App {
             provider_store: store,
             provider_load_error: provider_load_error.clone(),
             provider_selected: 0,
+            provider_marketplace_active: false,
+            marketplace_selected: 0,
+            marketplace_filter: MarketplaceFilter::All,
+            marketplace_search: String::new(),
+            marketplace_search_active: false,
+            marketplace_detail_open: false,
             provider_list_rect: Rect::new(0, 0, 0, 0),
             provider_status: provider_load_error
                 .clone()
                 .unwrap_or_else(|| "Provider configuration loaded".into()),
+            provider_operation_pending: false,
+            provider_events_rx: None,
             help_search: String::new(),
             help_selected: 0,
             help_scroll: 0,
@@ -485,6 +516,7 @@ pub fn run(database: Database) -> io::Result<()> {
             }
         }
         poll_chat_events(&mut app);
+        poll_provider_events(&mut app);
         if last_tick.elapsed() >= tick {
             last_tick = Instant::now();
         }
@@ -498,6 +530,99 @@ pub fn run(database: Database) -> io::Result<()> {
     )?;
     terminal.show_cursor()?;
     Ok(())
+}
+
+fn poll_provider_events(app: &mut App) {
+    let Some(rx) = app.provider_events_rx.take() else {
+        return;
+    };
+    loop {
+        match rx.try_recv() {
+            Ok(ProviderOperationEvent::Models {
+                profile_id,
+                base_url,
+                result,
+            }) => {
+                app.provider_operation_pending = false;
+                let Some(provider) = app.provider_form.as_mut().filter(|provider| {
+                    app.provider_form_open
+                        && provider.id == profile_id
+                        && provider.base_url == base_url
+                }) else {
+                    app.provider_status =
+                        "Discarded model results because provider settings changed.".into();
+                    break;
+                };
+                match result {
+                    Ok(models) if models.is_empty() => {
+                        provider.available_models.clear();
+                        app.provider_status =
+                            "Provider returned no models; enter the model ID manually.".into();
+                    }
+                    Ok(models) => {
+                        provider.available_models = models;
+                        app.provider_model_selected = provider
+                            .available_models
+                            .iter()
+                            .position(|model| model == &provider.model)
+                            .unwrap_or(0);
+                        app.provider_status = format!(
+                            "Loaded {} model(s); use ↑/↓ and Enter to select.",
+                            provider.available_models.len()
+                        );
+                        app.provider_model_picker_open = true;
+                    }
+                    Err(error) => {
+                        app.provider_status = format!(
+                            "Could not list models: {error}. You can enter a model ID manually."
+                        );
+                    }
+                }
+                break;
+            }
+            Ok(ProviderOperationEvent::ConnectionTest {
+                profile_id,
+                elapsed_ms,
+                result,
+            }) => {
+                app.provider_operation_pending = false;
+                let Some(provider) = app
+                    .provider_store
+                    .providers
+                    .iter_mut()
+                    .find(|provider| provider.id == profile_id)
+                else {
+                    app.provider_status =
+                        "Provider test finished after the profile was removed.".into();
+                    break;
+                };
+                provider.latency_ms = Some(elapsed_ms);
+                provider.last_test = Some(result.clone());
+                provider.test_history.insert(
+                    0,
+                    format!("{} — {}", chrono::Utc::now().to_rfc3339(), result),
+                );
+                provider.test_history.truncate(20);
+                app.provider_status = match app.provider_store.save() {
+                    Ok(()) => result,
+                    Err(error) => {
+                        format!("Connection tested, but result could not be saved: {error}")
+                    }
+                };
+                break;
+            }
+            Err(TryRecvError::Empty) => {
+                app.provider_events_rx = Some(rx);
+                break;
+            }
+            Err(TryRecvError::Disconnected) => {
+                app.provider_operation_pending = false;
+                app.provider_events_rx = None;
+                app.provider_status = "Provider operation worker ended unexpectedly.".into();
+                break;
+            }
+        }
+    }
 }
 
 fn poll_chat_events(app: &mut App) {
@@ -1070,7 +1195,7 @@ fn send_chat(app: &mut App) {
         })
     else {
         app.chat_status =
-            "No AI provider configured. Press P or Ctrl+K and choose AI & Models.".into();
+            "No AI provider configured. Press P or Ctrl+K and choose FANGER AI HUB.".into();
         return;
     };
     if !provider.enabled {
@@ -1326,7 +1451,7 @@ fn active_provider_summary(store: &ProviderStore) -> String {
             provider.model,
             provider.last_test.as_deref().unwrap_or("not tested")
         ),
-        None => "No AI provider configured · Alt+P or Ctrl+K → AI & Models".into(),
+        None => "No AI provider configured · Alt+P or Ctrl+K → FANGER AI HUB".into(),
     }
 }
 
@@ -4474,7 +4599,95 @@ fn new_academic_id(prefix: &str) -> String {
     format!("{prefix}-{}-{timestamp}-{sequence}", std::process::id())
 }
 
+fn start_model_discovery(app: &mut App) {
+    if app.provider_operation_pending {
+        app.provider_status = "Wait for the current provider operation to finish.".into();
+        return;
+    }
+    let Some(provider) = app.provider_form.clone() else {
+        app.provider_status = "No provider is being edited.".into();
+        return;
+    };
+    let profile_id = provider.id.clone();
+    let base_url = provider.base_url.clone();
+    let entered_api_key = app.provider_api_key.clone();
+    let (sender, receiver) = mpsc::channel();
+    let spawn_result = thread::Builder::new()
+        .name("fanger-model-discovery".into())
+        .spawn(move || {
+            let result = discover_models(&provider, Some(&entered_api_key));
+            let _ = sender.send(ProviderOperationEvent::Models {
+                profile_id,
+                base_url,
+                result,
+            });
+        });
+    match spawn_result {
+        Ok(_) => {
+            app.provider_events_rx = Some(receiver);
+            app.provider_operation_pending = true;
+            app.provider_status = "Loading models in the background…".into();
+        }
+        Err(error) => {
+            app.provider_status = format!("Could not start model discovery: {error}");
+        }
+    }
+}
+
+fn start_provider_test(app: &mut App, provider: ProviderConfig) {
+    if app.provider_operation_pending {
+        app.provider_status = "Wait for the current provider operation to finish.".into();
+        return;
+    }
+    let profile_id = provider.id.clone();
+    let provider_name = provider.name.clone();
+    let (sender, receiver) = mpsc::channel();
+    let spawn_result = thread::Builder::new()
+        .name("fanger-provider-test".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = match test_connection(&provider) {
+                Ok(models) => match test_chat_completion(&provider) {
+                    Ok(chat) => format!("{models}; {chat}"),
+                    Err(error) => format!("Models OK but chat test failed: {error}"),
+                },
+                Err(error) => match test_chat_completion(&provider) {
+                    Ok(chat) => {
+                        format!("Model discovery unavailable; chat test successful: {chat}")
+                    }
+                    Err(chat_error) => {
+                        format!("Test failed: {error}; chat test: {chat_error}")
+                    }
+                },
+            };
+            let _ = sender.send(ProviderOperationEvent::ConnectionTest {
+                profile_id,
+                elapsed_ms: started.elapsed().as_millis(),
+                result,
+            });
+        });
+    match spawn_result {
+        Ok(_) => {
+            app.provider_events_rx = Some(receiver);
+            app.provider_operation_pending = true;
+            app.provider_status = format!("Testing {provider_name} in the background…");
+        }
+        Err(error) => {
+            app.provider_status = format!("Could not start provider test: {error}");
+        }
+    }
+}
+
 fn provider_click(app: &mut App, row: u16) {
+    if app.provider_marketplace_active {
+        let entries = filtered_catalog(&app.marketplace_search, app.marketplace_filter);
+        let index = row.saturating_sub(app.provider_list_rect.y) as usize / 2;
+        if index < entries.len() {
+            app.marketplace_selected = index;
+            app.provider_status = "Marketplace provider selected".into();
+        }
+        return;
+    }
     if app.provider_store.providers.is_empty() {
         return;
     }
@@ -4483,6 +4696,89 @@ fn provider_click(app: &mut App, row: u16) {
         app.provider_selected = index;
         app.provider_status = "Provider selected".into();
     }
+}
+
+fn selected_marketplace_provider(app: &App) -> Option<&'static crate::ai::hub::ProviderListing> {
+    filtered_catalog(&app.marketplace_search, app.marketplace_filter)
+        .get(app.marketplace_selected)
+        .copied()
+}
+
+fn start_marketplace_account(app: &mut App) {
+    if app.provider_load_error.is_some() {
+        app.provider_status =
+            "Provider settings could not be loaded; existing data is protected from overwrite."
+                .into();
+        return;
+    }
+    let Some(listing) = selected_marketplace_provider(app) else {
+        app.provider_status = "Select a provider first.".into();
+        return;
+    };
+    if !listing.current_adapter_support || listing.base_url.is_empty() {
+        app.provider_status =
+            "This provider is listed for discovery, but its API adapter is not available yet."
+                .into();
+        return;
+    }
+    let account_id = format!("{}-{}", listing.id, new_academic_id("account"));
+    let profile = listing.account_config(account_id, listing.name);
+    app.provider_marketplace_active = false;
+    app.provider_form = Some(profile);
+    app.provider_form_open = true;
+    app.provider_field = 0;
+    app.provider_api_key.clear();
+    app.provider_header_input.clear();
+    app.provider_status = format!(
+        "Connect {}. Enter a model ID or use Ctrl+M to discover models.",
+        listing.name
+    );
+}
+
+fn open_selected_marketplace_link(
+    app: &mut App,
+    select: impl FnOnce(&'static crate::ai::hub::ProviderListing) -> Option<&'static str>,
+) {
+    let Some(listing) = selected_marketplace_provider(app) else {
+        app.provider_status = "Select a provider first.".into();
+        return;
+    };
+    let Some(url) = select(listing) else {
+        app.provider_status = "This provider does not have a verified link for that action.".into();
+        return;
+    };
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        app.provider_status = "The catalog link is invalid.".into();
+        return;
+    };
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        app.provider_status = "Only verified HTTPS catalog links can be opened.".into();
+        return;
+    }
+    let result = open_browser_url(url);
+    app.provider_status = match result {
+        Ok(()) => format!("Opened official provider page: {}", listing.name),
+        Err(error) => format!("Could not open provider page: {error}"),
+    };
+}
+
+#[cfg(target_os = "linux")]
+fn open_browser_url(url: &str) -> io::Result<()> {
+    Command::new("xdg-open").arg(url).spawn().map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+fn open_browser_url(url: &str) -> io::Result<()> {
+    Command::new("open").arg(url).spawn().map(|_| ())
+}
+
+#[cfg(target_os = "windows")]
+fn open_browser_url(url: &str) -> io::Result<()> {
+    Command::new("rundll32")
+        .arg("url.dll,FileProtocolHandler")
+        .arg(url)
+        .spawn()
+        .map(|_| ())
 }
 
 fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Result<bool> {
@@ -4955,35 +5251,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                 }
             }
             KeyCode::Char('m') if modifiers.contains(KeyModifiers::CONTROL) => {
-                if let Some(mut provider) = app.provider_form.clone() {
-                    match discover_models(&provider, Some(app.provider_api_key.as_str())) {
-                        Ok(models) if models.is_empty() => {
-                            provider.available_models.clear();
-                            app.provider_form = Some(provider);
-                            app.provider_status =
-                                "Provider returned no models; enter the model ID manually.".into();
-                        }
-                        Ok(models) => {
-                            provider.available_models = models;
-                            app.provider_model_selected = provider
-                                .available_models
-                                .iter()
-                                .position(|model| model == &provider.model)
-                                .unwrap_or(0);
-                            app.provider_status = format!(
-                                "Loaded {} model(s); use ↑/↓ and Enter to select.",
-                                provider.available_models.len()
-                            );
-                            app.provider_form = Some(provider);
-                            app.provider_model_picker_open = true;
-                        }
-                        Err(error) => {
-                            app.provider_status = format!(
-                                "Could not list models: {error}. You can enter a model ID manually."
-                            );
-                        }
-                    }
-                }
+                start_model_discovery(app);
             }
             KeyCode::Char(c)
                 if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
@@ -5150,6 +5418,16 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
     if app.palette_open {
         match code {
             KeyCode::Esc => app.palette_open = false,
+            KeyCode::Tab => {
+                let count = filtered_palette_commands(&app.palette_input).len();
+                app.palette_selected = app
+                    .palette_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::BackTab => {
+                app.palette_selected = app.palette_selected.saturating_sub(1);
+            }
             KeyCode::Enter => {
                 if let Some(command) = filtered_palette_commands(&app.palette_input)
                     .get(app.palette_selected)
@@ -5199,7 +5477,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
             return Ok(false);
         }
     }
-    if app.screen == Screen::Providers && app.provider_load_error.is_some() {
+    if app.screen == Screen::Providers
+        && app.provider_load_error.is_some()
+        && !app.provider_marketplace_active
+    {
         if code == KeyCode::Esc {
             app.screen = app.provider_return_screen;
         } else {
@@ -5207,8 +5488,93 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         }
         return Ok(false);
     }
+    if app.screen == Screen::Providers && app.provider_marketplace_active && !app.provider_form_open
+    {
+        if app.marketplace_search_active {
+            match code {
+                KeyCode::Esc => app.marketplace_search_active = false,
+                KeyCode::Enter => app.marketplace_search_active = false,
+                KeyCode::Backspace => {
+                    app.marketplace_search.pop();
+                    app.marketplace_selected = 0;
+                }
+                KeyCode::Char(character)
+                    if !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    app.marketplace_search.push(character);
+                    app.marketplace_selected = 0;
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+        match code {
+            KeyCode::Tab => {
+                let count = filtered_catalog(&app.marketplace_search, app.marketplace_filter).len();
+                app.marketplace_selected = app
+                    .marketplace_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::BackTab => {
+                app.marketplace_selected = app.marketplace_selected.saturating_sub(1);
+            }
+            KeyCode::Esc if app.marketplace_detail_open => {
+                app.marketplace_detail_open = false;
+            }
+            KeyCode::Esc => app.screen = app.provider_return_screen,
+            KeyCode::Char('m' | 'M') => {
+                app.provider_marketplace_active = false;
+                app.marketplace_detail_open = false;
+                app.provider_status = "My Providers".into();
+            }
+            KeyCode::Char('/') => app.marketplace_search_active = true,
+            KeyCode::Char('f' | 'F') => {
+                app.marketplace_filter = app.marketplace_filter.next();
+                app.marketplace_selected = 0;
+            }
+            KeyCode::Up => {
+                app.marketplace_selected = app.marketplace_selected.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                let count = filtered_catalog(&app.marketplace_search, app.marketplace_filter).len();
+                app.marketplace_selected = app
+                    .marketplace_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            }
+            KeyCode::Enter => app.marketplace_detail_open = true,
+            KeyCode::Char('a' | 'A') => start_marketplace_account(app),
+            KeyCode::Char('w' | 'W') => open_selected_marketplace_link(app, |item| {
+                (!item.website_url.is_empty()).then_some(item.website_url)
+            }),
+            KeyCode::Char('r' | 'R') => {
+                open_selected_marketplace_link(app, |item| item.registration_url)
+            }
+            KeyCode::Char('k' | 'K') => {
+                open_selected_marketplace_link(app, |item| item.api_key_url)
+            }
+            KeyCode::Char('d' | 'D') => open_selected_marketplace_link(app, |item| item.docs_url),
+            _ => {}
+        }
+        return Ok(false);
+    }
     if app.screen == Screen::Providers && !app.provider_form_open {
         match code {
+            KeyCode::Tab => {
+                app.provider_selected = app
+                    .provider_selected
+                    .saturating_add(1)
+                    .min(app.provider_store.providers.len().saturating_sub(1));
+            }
+            KeyCode::BackTab => {
+                app.provider_selected = app.provider_selected.saturating_sub(1);
+            }
+            KeyCode::Char('m' | 'M') => {
+                app.provider_marketplace_active = true;
+                app.marketplace_detail_open = false;
+                app.provider_status = "Provider marketplace".into();
+            }
             KeyCode::Esc if app.provider_action_pending.take().is_some() => {
                 app.provider_status = "Delete cancelled".into();
             }
@@ -5255,13 +5621,10 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     .cloned()
                 {
                     let previous_store = app.provider_store.clone();
-                    let mut duplicate = p;
-                    duplicate.id = new_academic_id("provider");
-                    duplicate.name.push_str(" (copy)");
-                    duplicate.is_default = false;
+                    let duplicate = p.duplicate_for_new_account(new_academic_id("account"));
                     app.provider_store.providers.push(duplicate);
                     app.provider_status = match app.provider_store.save() {
-                        Ok(()) => "Provider duplicated".into(),
+                        Ok(()) => "Account duplicated; credentials were not copied".into(),
                         Err(error) => {
                             app.provider_store = previous_store;
                             format!("Provider duplication failed: {error}")
@@ -5276,42 +5639,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
                     .get(app.provider_selected)
                     .cloned()
                 {
-                    let started = Instant::now();
-                    app.provider_status = match test_connection(&p) {
-                        Ok(v) => match test_chat_completion(&p) {
-                            Ok(chat) => format!("{v}; {chat}"),
-                            Err(e) => format!("Models OK but chat test failed: {e}"),
-                        },
-                        Err(e) => {
-                            let chat = test_chat_completion(&p);
-                            match chat {
-                                Ok(v) => format!(
-                                    "Model discovery unavailable; chat test successful: {v}"
-                                ),
-                                Err(chat_error) => {
-                                    format!("Test failed: {e}; chat test: {chat_error}")
-                                }
-                            }
-                        }
-                    };
-                    if let Some(p) = app.provider_store.providers.get_mut(app.provider_selected) {
-                        p.latency_ms = Some(started.elapsed().as_millis());
-                        p.last_test = Some(app.provider_status.clone());
-                        p.test_history.insert(
-                            0,
-                            format!(
-                                "{} — {}",
-                                chrono::Utc::now().to_rfc3339(),
-                                app.provider_status
-                            ),
-                        );
-                        p.test_history.truncate(20);
-                        if let Err(error) = app.provider_store.save() {
-                            app.provider_status = format!(
-                                "Connection tested, but result could not be saved: {error}"
-                            );
-                        }
-                    }
+                    start_provider_test(app, p);
                 }
             }
             KeyCode::Char('d') => {
@@ -6170,6 +6498,14 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> io::Resu
         }
     }
     match code {
+        KeyCode::Tab => {
+            move_tab_selection(app, 1);
+            return Ok(false);
+        }
+        KeyCode::BackTab => {
+            move_tab_selection(app, -1);
+            return Ok(false);
+        }
         KeyCode::Char('q') => return Ok(true),
         KeyCode::Char('?') => app.screen = Screen::Help,
         KeyCode::Char('h') => app.screen = Screen::Help,
@@ -6243,7 +6579,7 @@ fn execute_palette(app: &mut App) {
         app.screen = Screen::LearningPlan;
     } else if q.contains("academy") || q.contains("course") {
         app.screen = Screen::Academies;
-    } else if q.contains("provider") || q.contains("model") {
+    } else if q.contains("provider") || q.contains("model") || q.contains("hub") {
         app.provider_return_screen = app.screen;
         app.screen = Screen::Providers;
     } else if q.contains("search") {
@@ -6270,6 +6606,46 @@ fn execute_palette(app: &mut App) {
         app.screen = Screen::Settings;
     } else {
         app.message = format!("No command matches: {}", app.palette_input);
+    }
+}
+
+fn move_tab_selection(app: &mut App, direction: isize) {
+    match app.screen {
+        Screen::Tutor => {
+            let count = app.conversation_store.conversations.len();
+            if direction > 0 {
+                app.conversation_selected = app
+                    .conversation_selected
+                    .saturating_add(1)
+                    .min(count.saturating_sub(1));
+            } else {
+                app.conversation_selected = app.conversation_selected.saturating_sub(1);
+            }
+            restore_conversation_lesson_context(app);
+        }
+        Screen::Help => move_help_selection(app, direction),
+        Screen::Academies => move_catalog_selection(app, direction),
+        Screen::Settings => {
+            if direction > 0 {
+                app.settings_selected = app.settings_selected.saturating_add(1).min(4);
+            } else {
+                app.settings_selected = app.settings_selected.saturating_sub(1);
+            }
+        }
+        Screen::Providers => {
+            if direction > 0 {
+                app.provider_selected = app
+                    .provider_selected
+                    .saturating_add(1)
+                    .min(app.provider_store.providers.len().saturating_sub(1));
+            } else {
+                app.provider_selected = app.provider_selected.saturating_sub(1);
+            }
+        }
+        Screen::Notes | Screen::Reviews | Screen::Search | Screen::Examinations => {
+            move_workspace_selection(app, direction);
+        }
+        _ => {}
     }
 }
 
@@ -7142,13 +7518,26 @@ fn render_main(frame: &mut Frame, area: Rect, app: &mut App) {
             }
         }
         Screen::Providers => {
-            app.provider_list_rect = screens::provider_manager::render(
-                frame,
-                area,
-                &app.provider_store,
-                app.provider_selected,
-                &app.provider_status,
-            );
+            if app.provider_marketplace_active {
+                app.provider_list_rect = screens::provider_marketplace::render(
+                    frame,
+                    area,
+                    app.marketplace_selected,
+                    app.marketplace_filter,
+                    &app.marketplace_search,
+                    app.marketplace_search_active,
+                    app.marketplace_detail_open,
+                    &app.provider_status,
+                );
+            } else {
+                app.provider_list_rect = screens::provider_manager::render(
+                    frame,
+                    area,
+                    &app.provider_store,
+                    app.provider_selected,
+                    &app.provider_status,
+                );
+            }
         }
         Screen::Tutor => {
             let tutor_columns = if area.width < 90 || area.height < 20 {
@@ -7326,7 +7715,7 @@ fn render_generic(frame: &mut Frame, area: Rect, screen: Screen, message: &str) 
             Line::from(Span::styled("AI ASSISTANT", theme::title())),
             Line::from(""),
             Line::from("AI chat is available from the Tutor screen."),
-            Line::from("Configure a provider under Settings → AI & Models."),
+            Line::from("Configure a provider in FANGER AI HUB."),
         ],
         Screen::Labs => vec![
             Line::from(Span::styled("LABS UNAVAILABLE", theme::title())),
@@ -7650,6 +8039,80 @@ mod audit_tests {
     }
 
     #[test]
+    fn marketplace_search_opens_a_profile_in_the_existing_account_editor() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_load_error = None;
+        app.screen = Screen::Providers;
+        app.provider_marketplace_active = true;
+
+        assert!(!handle_key(&mut app, KeyCode::Char('/'), KeyModifiers::NONE).unwrap());
+        for character in "OpenRouter".chars() {
+            assert!(!handle_key(&mut app, KeyCode::Char(character), KeyModifiers::NONE).unwrap());
+        }
+        assert!(!handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap());
+        assert_eq!(
+            filtered_catalog(&app.marketplace_search, app.marketplace_filter)
+                .get(app.marketplace_selected)
+                .map(|provider| provider.id),
+            Some("openrouter")
+        );
+
+        assert!(!handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE).unwrap());
+        let provider = app.provider_form.as_ref().unwrap();
+        assert_eq!(provider.name, "OpenRouter");
+        assert_eq!(provider.base_url, "https://openrouter.ai/api/v1");
+        assert!(!provider.api_key_stored);
+        assert!(app.provider_form_open);
+        assert!(!app.provider_marketplace_active);
+    }
+
+    #[test]
+    fn command_palette_tab_and_backtab_move_the_highlight() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        open_palette(&mut app);
+
+        assert_eq!(app.palette_selected, 0);
+        assert!(!handle_key(&mut app, KeyCode::Tab, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.palette_selected, 1);
+        assert!(!handle_key(&mut app, KeyCode::BackTab, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.palette_selected, 0);
+    }
+
+    #[test]
+    fn marketplace_tab_and_arrows_move_the_provider_selection() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_load_error = None;
+        app.screen = Screen::Providers;
+        app.provider_marketplace_active = true;
+        app.marketplace_selected = 0;
+
+        assert!(!handle_key(&mut app, KeyCode::Tab, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.marketplace_selected, 1);
+        assert!(!handle_key(&mut app, KeyCode::Up, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.marketplace_selected, 0);
+        assert!(!handle_key(&mut app, KeyCode::Down, KeyModifiers::NONE).unwrap());
+        assert_eq!(app.marketplace_selected, 1);
+    }
+
+    #[test]
+    fn marketplace_does_not_offer_an_unavailable_adapter_as_connectable() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_load_error = None;
+        app.screen = Screen::Providers;
+        app.provider_marketplace_active = true;
+        app.marketplace_search = "Kilo".into();
+
+        assert!(!handle_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE).unwrap());
+
+        assert!(!app.provider_form_open);
+        assert!(app.provider_status.contains("adapter is not available"));
+    }
+
+    #[test]
     fn sidebar_mouse_navigation_opens_ai_assistant_and_search() {
         let (_temporary, database) = TemporaryDatabase::open();
         let mut app = App::new(database).unwrap();
@@ -7734,12 +8197,12 @@ mod audit_tests {
         assert!(!app.palette_open);
 
         open_palette(&mut app);
-        for character in "provider".chars() {
+        for character in "hub".chars() {
             handle_key(&mut app, KeyCode::Char(character), KeyModifiers::NONE).unwrap();
         }
         assert_eq!(
             filtered_palette_commands(&app.palette_input),
-            ["AI Providers"]
+            ["FANGER AI HUB"]
         );
         handle_key(&mut app, KeyCode::Enter, KeyModifiers::NONE).unwrap();
         assert_eq!(app.screen, Screen::Providers);
@@ -7749,6 +8212,7 @@ mod audit_tests {
     fn primary_screens_render_at_compact_normal_and_wide_terminal_sizes() {
         let (_temporary, database) = TemporaryDatabase::open();
         let mut app = App::new(database).unwrap();
+        app.provider_load_error = None;
         for (width, height) in [(48, 16), (56, 14), (60, 20), (80, 24), (80, 30), (120, 40)] {
             let backend = ratatui::backend::TestBackend::new(width, height);
             let mut terminal = Terminal::new(backend).unwrap();
@@ -7771,7 +8235,53 @@ mod audit_tests {
                 app.screen = screen;
                 terminal.draw(|frame| render(frame, &mut app)).unwrap();
             }
+            app.screen = Screen::Providers;
+            app.provider_marketplace_active = true;
+            terminal.draw(|frame| render(frame, &mut app)).unwrap();
+            app.provider_marketplace_active = false;
         }
+    }
+
+    #[test]
+    fn model_discovery_results_update_only_the_matching_open_editor() {
+        let (_temporary, database) = TemporaryDatabase::open();
+        let mut app = App::new(database).unwrap();
+        app.provider_form_open = true;
+        app.provider_operation_pending = true;
+        app.provider_form = Some(ProviderConfig {
+            id: "discovery-profile".into(),
+            base_url: "https://api.example.test/v1".into(),
+            ..ProviderConfig::default()
+        });
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(ProviderOperationEvent::Models {
+                profile_id: "discovery-profile".into(),
+                base_url: "https://api.example.test/v1".into(),
+                result: Ok(vec!["model-a".into(), "model-b".into()]),
+            })
+            .unwrap();
+        drop(sender);
+        app.provider_events_rx = Some(receiver);
+
+        poll_provider_events(&mut app);
+
+        assert!(!app.provider_operation_pending);
+        assert_eq!(
+            app.provider_form.as_ref().unwrap().available_models,
+            ["model-a", "model-b"]
+        );
+        assert!(app.provider_model_picker_open);
+        assert!(app.provider_status.starts_with("Loaded 2 model(s)"));
+    }
+
+    #[test]
+    fn custom_header_values_are_masked_in_the_provider_editor() {
+        assert_eq!(
+            masked_custom_headers("X-Workspace:learning; X-Title:Fanger"),
+            "X-Workspace:••••••••; X-Title:••••••"
+        );
+        assert_eq!(masked_custom_headers(""), "none");
     }
 
     #[test]
@@ -7785,7 +8295,7 @@ mod audit_tests {
 
         assert!(!app.chat_generating);
         assert!(app.chat_status.contains("No AI provider configured"));
-        assert!(app.chat_status.contains("AI & Models"));
+        assert!(app.chat_status.contains("FANGER AI HUB"));
     }
 
     #[test]
@@ -9034,7 +9544,10 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
         format!("Top-p: {}", p.top_p),
         format!("Timeout: {} seconds", p.timeout_seconds),
         format!("Enabled: {}", p.enabled),
-        format!("Custom headers: {}", app.provider_header_input),
+        format!(
+            "Custom headers: {}",
+            masked_custom_headers(&app.provider_header_input)
+        ),
     ];
     let mut lines = Vec::new();
     for (i, label) in labels.iter().enumerate() {
@@ -9113,6 +9626,30 @@ fn render_provider_form(frame: &mut Frame, app: &mut App) {
             ),
             picker,
         );
+    }
+}
+
+fn masked_custom_headers(input: &str) -> String {
+    let headers = input
+        .split(';')
+        .filter_map(|header| {
+            let (name, value) = header.split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let masked = if value.trim().is_empty() {
+                "(empty)".to_string()
+            } else {
+                "•".repeat(value.trim().chars().count())
+            };
+            Some(format!("{name}:{masked}"))
+        })
+        .collect::<Vec<_>>();
+    if headers.is_empty() {
+        "none".into()
+    } else {
+        headers.join("; ")
     }
 }
 

@@ -144,7 +144,9 @@ pub fn render(
             "AI is optional. Configure a provider to start a conversation.",
             theme::title(),
         )));
-        lines.push(Line::from("Press Alt+P or Ctrl+K, then open AI & Models."));
+        lines.push(Line::from(
+            "Press Alt+P or Ctrl+K, then open FANGER AI HUB.",
+        ));
     } else if draft_messages.is_empty() {
         lines.push(Line::from(Span::styled(
             "Start a real conversation with the selected provider.",

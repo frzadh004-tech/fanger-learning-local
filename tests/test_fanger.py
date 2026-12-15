@@ -1530,12 +1530,77 @@ def test_default_provider_uses_freemodel_environment_and_auto_tools() -> None:
     assert config.provider.default_model == ""
 
 
+def test_proxychains_detection_prevents_double_http_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fanger.agent.provider import running_under_proxychains
+
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.delenv("PROXYCHAINS_CONF_FILE", raising=False)
+    assert not running_under_proxychains()
+
+    monkeypatch.setenv("LD_PRELOAD", "/usr/lib/libproxychains4.so")
+    assert running_under_proxychains()
+
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.setenv("PROXYCHAINS_CONF_FILE", "/etc/proxychains.conf")
+    assert running_under_proxychains()
+
+
 def test_provider_url_validation_allows_loopback_http_only() -> None:
     assert validate_provider_url("http://localhost:11434/v1/") == "http://localhost:11434/v1"
     assert validate_provider_url("https://api.example.test/v1") == "https://api.example.test/v1"
     assert validate_provider_url("http://api.example.test/v1") == "http://api.example.test/v1"
     with pytest.raises(ValueError, match="without credentials"):
         validate_provider_url("https://user:pass@example.test/v1")
+
+
+def test_provider_marketplace_catalog_filters_and_tab_navigation(tmp_path: Path) -> None:
+    from textual.widgets import Input, OptionList
+    from fanger.app import FangerApp
+    from fanger.ui.provider_marketplace import filter_providers, find_provider
+
+    assert find_provider("ollama") is not None
+    assert find_provider("groq").base_url == "https://api.groq.com/openai/v1"
+    assert all(item.access == "local" for item in filter_providers("", "local"))
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._open_provider_marketplace()
+            await pilot.pause()
+            search = app.screen.query_one("#marketplace-search", Input)
+            options = app.screen.query_one("#marketplace-list", OptionList)
+            assert search.has_focus
+            await pilot.press("tab")
+            await pilot.pause()
+            assert app.screen.focused is options
+
+    asyncio.run(run())
+
+
+def test_provider_marketplace_connect_prefills_existing_setup(tmp_path: Path) -> None:
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app._provider_marketplace_selected("groq")
+            await pilot.pause()
+            assert app.screen.query_one("#provider-name").value == "Groq"
+            assert app.screen.query_one("#provider-base-url").value == "https://api.groq.com/openai/v1"
+
+    asyncio.run(run())
 
 
 def test_provider_setup_uses_environment_key_and_selects_model(
@@ -2330,6 +2395,107 @@ def test_lessons_command_lists_saved_courses_and_restores_each_tutor_chat(
                     if item.agent == "tutor" and item.course_id == course.id
                 ]
             ) == 2
+
+    asyncio.run(run())
+
+
+def test_command_palette_tab_moves_focus_and_highlight_to_results(tmp_path: Path) -> None:
+    from textual.widgets import Input, OptionList
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            app.action_open_palette()
+            await pilot.pause()
+            search = app.screen.query_one("#palette-input", Input)
+            search.focus()
+            await pilot.press("tab")
+            await pilot.pause()
+            options = app.screen.query_one("#palette-options", OptionList)
+            assert app.screen.focused is options
+            if options.option_count > 1:
+                assert options.highlighted == 1
+            else:
+                assert options.highlighted == 0
+
+    asyncio.run(run())
+
+
+def test_file_tree_creates_refreshes_and_opens_editable_files(tmp_path: Path) -> None:
+    from textual.widgets import DirectoryTree, TextArea
+    from fanger.app import FangerApp, FileViewerScreen
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            tree = app.query_one("#file-tree", DirectoryTree)
+            tree.focus()
+            await pilot.pause()
+            app.action_new_project_file()
+            await pilot.pause()
+            await pilot.click("#modal-input")
+            await pilot.press(*list("new-file.txt"), "enter")
+            await pilot.pause(1.2)
+            created = tmp_path / "new-file.txt"
+            assert created.exists()
+
+            app.push_screen(FileViewerScreen(created, "", editable=True))
+            await pilot.pause()
+            editor = app.screen.query_one("#file-content", TextArea)
+            assert not editor.read_only
+            editor.text = "editable from tree"
+            app.action_save_file()
+            await pilot.pause()
+            assert created.read_text(encoding="utf-8") == "editable from tree"
+
+    asyncio.run(run())
+
+
+def test_project_tree_snapshot_prunes_virtualenv_and_ignores(tmp_path: Path) -> None:
+    from fanger.ui.file_tree import ProjectTree
+
+    (tmp_path / ".venv").mkdir()
+    (tmp_path / ".venv" / "python").write_text("large dependency file", encoding="utf-8")
+    (tmp_path / "visible.txt").write_text("source", encoding="utf-8")
+
+    tree = ProjectTree(tmp_path)
+    snapshot = tree._capture_snapshot()
+
+    assert "visible.txt" in snapshot
+    assert not any(".venv" in relative for relative in snapshot)
+
+
+def test_project_tree_refreshes_for_external_file_changes(tmp_path: Path) -> None:
+    from textual.widgets import DirectoryTree
+    from fanger.app import FangerApp
+
+    app = FangerApp(
+        tmp_path,
+        config=FangerConfig(),
+        session_store=SessionStore(tmp_path / "sessions"),
+        learning_store=LearningStore(tmp_path / "learning.sqlite3"),
+    )
+
+    async def run() -> None:
+        async with app.run_test() as pilot:
+            external = tmp_path / "external.txt"
+            external.write_text("created outside", encoding="utf-8")
+            await pilot.pause(3.2)
+            tree = app.query_one("#file-tree", DirectoryTree)
+            assert "external.txt" in tree._snapshot
 
     asyncio.run(run())
 

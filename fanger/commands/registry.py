@@ -25,6 +25,7 @@ COMMANDS = (
     Command("model", "palette.model", "palette.category.settings", "", "/models", "switch_model"),
     Command("provider", "palette.provider", "palette.category.settings", "", "/provider", "switch_provider"),
     Command("configure-provider", "palette.configure_provider", "palette.category.settings", "", "/settings", "configure_settings"),
+    Command("marketplace", "palette.marketplace", "palette.category.settings", "", "/marketplace", "open_marketplace"),
     Command("probe", "palette.probe", "palette.category.settings", "", "/probe", "probe_provider"),
     Command("agent", "palette.agent", "palette.category.settings", "", "/agent", "switch_agent"),
     Command("courses", "palette.courses", "palette.category.project", "", "/courses", "choose_course"),

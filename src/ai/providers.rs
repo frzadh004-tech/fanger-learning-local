@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{
+    fs,
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    path::PathBuf,
+    time::Duration,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum ProviderKind {
@@ -54,6 +59,20 @@ impl Default for ProviderConfig {
             test_history: Vec::new(),
             latency_ms: None,
         }
+    }
+}
+
+impl ProviderConfig {
+    pub fn duplicate_for_new_account(&self, id: impl Into<String>) -> Self {
+        let mut duplicate = self.clone();
+        duplicate.id = id.into();
+        duplicate.name.push_str(" (copy)");
+        duplicate.is_default = false;
+        duplicate.api_key_stored = false;
+        duplicate.last_test = None;
+        duplicate.test_history.clear();
+        duplicate.latency_ms = None;
+        duplicate
     }
 }
 
@@ -146,8 +165,172 @@ pub fn validate_endpoint(provider: &ProviderConfig) -> Result<(), String> {
     {
         return Err("Base URL cannot contain credentials, query parameters, or fragments".into());
     }
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let host_lower = host.to_ascii_lowercase();
+    let local_name = host_lower == "localhost" || host_lower.ends_with(".localhost");
+    let reserved_name = local_name
+        || host_lower.ends_with(".local")
+        || host_lower.ends_with(".internal")
+        || host_lower.ends_with(".test")
+        || host_lower.ends_with(".invalid")
+        || host_lower.ends_with(".example");
+    let non_public_ip = host
+        .parse::<IpAddr>()
+        .is_ok_and(|address| !is_public_ip(address));
+    match provider.kind {
+        ProviderKind::Remote => {
+            if url.scheme() != "https" {
+                return Err("Remote provider endpoints must use HTTPS".into());
+            }
+            if reserved_name || non_public_ip {
+                return Err(
+                    "Remote provider endpoints cannot target local or private hosts".into(),
+                );
+            }
+        }
+        ProviderKind::Local => {
+            let local_ip = host.parse::<IpAddr>().is_ok_and(is_local_ip);
+            if !local_name && !local_ip {
+                return Err("Local providers must use a localhost or private-network host".into());
+            }
+        }
+    }
     if provider.timeout_seconds == 0 {
         return Err("Connection timeout must be greater than zero".into());
+    }
+    validate_custom_headers(provider)?;
+    Ok(())
+}
+
+fn is_local_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => address.is_loopback() || address.is_private(),
+        IpAddr::V6(address) => address.is_loopback() || address.is_unique_local(),
+    }
+}
+
+fn is_public_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            let shared = octets[0] == 100 && (64..=127).contains(&octets[1]);
+            let special_documentation_or_test =
+                (octets[0] == 192 && octets[1] == 0 && (octets[2] == 0 || octets[2] == 2))
+                    || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
+                    || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+                    || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+                    || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+                    || octets[0] >= 240;
+            !address.is_loopback()
+                && !address.is_private()
+                && !address.is_link_local()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && !address.is_broadcast()
+                && !shared
+                && !special_documentation_or_test
+        }
+        IpAddr::V6(address) => {
+            let octets = address.octets();
+            let first_segment = u16::from_be_bytes([octets[0], octets[1]]);
+            let global_unicast = first_segment & 0xe000 == 0x2000;
+            let documentation = first_segment == 0x2001 && octets[2] == 0x0d && octets[3] == 0xb8;
+            !address.is_loopback()
+                && !address.is_unique_local()
+                && !address.is_unicast_link_local()
+                && !address.is_unspecified()
+                && !address.is_multicast()
+                && global_unicast
+                && !documentation
+        }
+    }
+}
+
+pub(crate) fn remote_provider_dns_pin(
+    provider: &ProviderConfig,
+) -> Result<Option<(String, Vec<SocketAddr>)>, String> {
+    validate_endpoint(provider)?;
+    if provider.kind == ProviderKind::Local {
+        return Ok(None);
+    }
+    let url = reqwest::Url::parse(provider.base_url.trim()).map_err(|_| "Invalid URL")?;
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Provider endpoint must include a host".to_string())?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "Provider endpoint must include a valid port".to_string())?;
+    let addresses = (host.as_str(), port)
+        .to_socket_addrs()
+        .map_err(|_| "Could not safely resolve provider endpoint")?
+        .collect::<Vec<_>>();
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err("Provider endpoint resolves to a local or non-public address".into());
+    }
+    Ok(Some((host, addresses)))
+}
+
+fn validate_custom_headers(provider: &ProviderConfig) -> Result<(), String> {
+    if provider.custom_headers.len() > 20 {
+        return Err("At most 20 custom headers are allowed".into());
+    }
+    for (name, value) in &provider.custom_headers {
+        let name_lower = name.to_ascii_lowercase();
+        let valid_name = !name.is_empty()
+            && name.len() <= 128
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(
+                        byte,
+                        b'!' | b'#'
+                            | b'$'
+                            | b'%'
+                            | b'&'
+                            | b'\''
+                            | b'*'
+                            | b'+'
+                            | b'-'
+                            | b'.'
+                            | b'^'
+                            | b'_'
+                            | b'`'
+                            | b'|'
+                            | b'~'
+                    )
+            });
+        if !valid_name
+            || value.len() > 2_048
+            || value.chars().any(|character| character.is_control())
+        {
+            return Err("Custom headers contain an invalid name or value".into());
+        }
+        if matches!(
+            name_lower.as_str(),
+            "authorization"
+                | "proxy-authorization"
+                | "cookie"
+                | "set-cookie"
+                | "host"
+                | "connection"
+                | "proxy-connection"
+                | "content-length"
+                | "transfer-encoding"
+                | "upgrade"
+                | "trailer"
+                | "te"
+        ) || name_lower.starts_with("proxy-")
+            || name_lower.contains("api-key")
+            || name_lower.contains("auth")
+            || name_lower.contains("token")
+            || name_lower.contains("secret")
+            || name_lower.contains("password")
+            || name_lower.contains("credential")
+        {
+            return Err(
+                "Credential and routing headers are not allowed in plaintext custom headers".into(),
+            );
+        }
     }
     Ok(())
 }
@@ -189,9 +372,14 @@ pub fn discover_models(
     entered_api_key: Option<&str>,
 ) -> Result<Vec<String>, String> {
     validate_endpoint(provider)?;
-    let client = reqwest::blocking::Client::builder()
+    let mut client_builder = reqwest::blocking::Client::builder()
         .no_proxy()
-        .timeout(Duration::from_secs(provider.timeout_seconds))
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(provider.timeout_seconds));
+    if let Some((host, addresses)) = remote_provider_dns_pin(provider)? {
+        client_builder = client_builder.resolve_to_addrs(&host, &addresses);
+    }
+    let client = client_builder
         .build()
         .map_err(|error| format!("Could not create HTTP client: {error}"))?;
     let url = format!("{}/models", provider.base_url.trim_end_matches('/'));
@@ -354,6 +542,63 @@ mod tests {
     }
 
     #[test]
+    fn remote_endpoints_require_https_and_reject_private_hosts() {
+        let provider = ProviderConfig {
+            kind: ProviderKind::Remote,
+            base_url: "http://api.example.test/v1".into(),
+            ..ProviderConfig::default()
+        };
+        assert_eq!(
+            validate_endpoint(&provider).unwrap_err(),
+            "Remote provider endpoints must use HTTPS"
+        );
+
+        let provider = ProviderConfig {
+            base_url: "https://169.254.169.254/latest".into(),
+            ..provider
+        };
+        assert!(
+            validate_endpoint(&provider)
+                .unwrap_err()
+                .contains("local or private")
+        );
+    }
+
+    #[test]
+    fn local_endpoints_allow_loopback_but_reject_link_local_metadata_hosts() {
+        let provider = ProviderConfig {
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            ..ProviderConfig::default()
+        };
+        assert!(validate_endpoint(&provider).is_ok());
+
+        let provider = ProviderConfig {
+            base_url: "http://169.254.169.254/latest".into(),
+            ..provider
+        };
+        assert!(validate_endpoint(&provider).is_err());
+    }
+
+    #[test]
+    fn custom_headers_reject_credentials_and_header_injection() {
+        let provider = ProviderConfig {
+            custom_headers: vec![("Authorization".into(), "Bearer secret".into())],
+            ..ProviderConfig::default()
+        };
+        assert!(
+            validate_endpoint(&provider)
+                .unwrap_err()
+                .contains("Credential")
+        );
+
+        let provider = ProviderConfig {
+            custom_headers: vec![("X-Workspace".into(), "safe\r\nHost: localhost".into())],
+            ..ProviderConfig::default()
+        };
+        assert!(validate_endpoint(&provider).is_err());
+    }
+
+    #[test]
     fn provider_store_serializes_without_secrets() {
         let provider = ProviderConfig {
             api_key_stored: true,
@@ -394,6 +639,31 @@ mod tests {
         assert!(saved.contains("api_key_stored = true"));
         assert!(!saved.contains("test-key-value"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicate_account_never_inherits_a_keyring_reference_or_health_state() {
+        let original = ProviderConfig {
+            id: "provider-primary".into(),
+            name: "Primary account".into(),
+            kind: ProviderKind::Remote,
+            api_key_stored: true,
+            is_default: true,
+            last_test: Some("Connected".into()),
+            test_history: vec!["Connected".into()],
+            latency_ms: Some(12),
+            ..ProviderConfig::default()
+        };
+
+        let duplicate = original.duplicate_for_new_account("provider-secondary");
+
+        assert_eq!(duplicate.id, "provider-secondary");
+        assert_eq!(duplicate.name, "Primary account (copy)");
+        assert!(!duplicate.api_key_stored);
+        assert!(!duplicate.is_default);
+        assert!(duplicate.last_test.is_none());
+        assert!(duplicate.test_history.is_empty());
+        assert!(duplicate.latency_ms.is_none());
     }
 
     #[test]
@@ -452,7 +722,7 @@ mod tests {
         let provider = ProviderConfig {
             id: "custom-endpoint".into(),
             name: "Custom endpoint".into(),
-            kind: ProviderKind::Remote,
+            kind: ProviderKind::Local,
             base_url: format!("http://{address}/v1"),
             model: String::new(),
             custom_headers: vec![("X-Workspace".into(), "learning".into())],
